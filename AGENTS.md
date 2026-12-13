@@ -1,3 +1,13 @@
+## GODsend 360 Enhanced NAS development
+
+Read [DEVELOPMENT.md](DEVELOPMENT.md) for milestones and security boundaries. Current scope is the offline inventory command in `src/server/cmd/library-scan` and its read-only service in `src/server/services/library`. Keep it independent of HTTP, downloads, Electron, FTP and provider caches.
+
+- Use Go 1.24+ and run `go test -C src/server ./...` plus the scanner checks in `.github/workflows/library.yml`. Use synthetic fixtures in temporary directories. Never scan production data, connect to a console or publish images during initial development.
+- Treat the authorized root as immutable. Use rooted file APIs, skip links and special files, bound header reads and keep generated state outside the library. Preserve all directory names, editions and discs. Flag ambiguous metadata and duplicate candidates without taking action.
+- Protect inventory paths, profiles and saves. Keep credentials and personal data out of logs, source, fixtures and external services. Never alter signatures, licenses or DRM.
+- Future management operations require authentication, server-side path checks, dry runs and explicit confirmation before console writes. Fail closed on destination conflicts and incompatible updates. Never overwrite automatically or activate updates automatically.
+- Preserve upstream MIT attribution and review third-party licenses before importing code. Follow the legacy release instructions below only for explicitly authorized releases.
+
 ## Project overview
 
 GODsend-360 is a local-network game management system for Xbox 360 consoles running the Aurora dashboard. It has three main components:
