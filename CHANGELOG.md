@@ -11,6 +11,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Added optional SQLite indexing, incremental scans, bounded metadata readers, game and update queries, and explicit digest verification to support offline library review.
+
 - Added a read-only inventory command and synthetic tests so NAS users can inspect nested Xbox content and incomplete GOD pairs without reorganizing their RomM library or contacting a console.
 
 ## [2.14.5] - 2026-11-25

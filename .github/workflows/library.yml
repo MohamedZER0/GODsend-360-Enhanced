@@ -17,10 +17,27 @@ jobs:
         with:
           go-version: '1.26.x'
           cache-dependency-path: src/server/go.sum
-      - run: go vet ./services/library ./cmd/library-scan
-      - run: go test -race -count=1 ./services/library
+      - run: go mod verify
+      - run: go vet ./...
+      - name: Exercise catalog migration, recovery, privacy and concurrency
+        run: go test -v -race -count=1 ./services/library
       - run: |
-          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/library-scan" ./cmd/library-scan
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/library-scan" ./cmd/library-scan
           fixture=$(mktemp -d)
           touch "$fixture/Game.iso"
           "$RUNNER_TEMP/library-scan" "$fixture" | jq -e 'length == 1 and .[0].Kind == "iso" and .[0].Path == "Game.iso"'
+          data=$(mktemp -d)
+          "$RUNNER_TEMP/library-scan" -data "$data" "$fixture" | jq -e '.Added == 1 and .Generation == 1'
+          "$RUNNER_TEMP/library-scan" -data "$data" "$fixture" | jq -e '.Added == 0 and .Reused == 1 and .Generation == 2'
+          "$RUNNER_TEMP/library-scan" -data "$data" -full "$fixture" | jq -e '.Reused == 0 and .Generation == 3'
+          python3 - "$data/library-index/catalog.sqlite" <<'PY'
+          import os, sqlite3, sys
+          path = sys.argv[1]
+          assert os.stat(path).st_mode & 0o777 == 0o600
+          with sqlite3.connect("file:" + path + "?mode=ro", uri=True) as db:
+              assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+              assert db.execute("SELECT count(*) FROM packages").fetchone() == (1,)
+              assert db.execute("SELECT generation FROM catalog").fetchone() == (3,)
+          PY
+      - run: go test -count=1 ./...
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/godsend" .
