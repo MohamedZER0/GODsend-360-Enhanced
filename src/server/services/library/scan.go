@@ -2,61 +2,77 @@
 package library
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
-	"unicode/utf16"
 )
 
+// Item describes a single package, never a merged game. Empty metadata and
+// zero numeric fields mean unavailable. Directory hints never establish IDs.
 type Item struct {
+	ID                                              int64
 	Path, Kind, ContentType, TitleID, MediaID, Name string
+	Format, ContentID, Publisher, Validation        string
+	TitleHint, TypeHint                             string
 	Disc, Discs                                     uint8
-	Version                                         uint32
-	Size                                            int64
-	Sensitive                                       bool
-	hasData                                         bool
-	Issues                                          []string
+	Version, BaseVersion                            uint32
+	Size, ModifiedNS                                int64
+	Sensitive, LegacyCache, UpdateConfirmed         bool
+	Issues, Segments                                []string
+
+	// Internal index data for incremental scans and structural checks.
+	Identity, Fingerprint, HeaderStamp, HeaderDigest string
+	HeaderSize, HeaderModifiedNS                     int64
+	ExpectedSegments                                 uint32
+	ExpectedBytes                                    uint64
+	hasData                                          bool
 }
 
 var kinds = map[string]string{
-	"00000001": "save", "00000002": "dlc", "00004000": "installed-game",
-	"00005000": "xbox-title", "00007000": "god", "00009000": "avatar",
-	"00010000": "profile", "00020000": "picture", "00030000": "theme",
-	"00060000": "save", "00090000": "video", "00080000": "demo", "000B0000": "update", "000C0000": "trailer", "000D0000": "xbla",
-	"000E0000": "xna", "00200000": "tv", "00400000": "game-video", "00300000": "music-video",
+	"00000001": "save", "00000002": "dlc", "00001000": "xbox360-title",
+	"00003000": "xblig", "00004000": "installed-game", "00005000": "xbox-title",
+	"00007000": "god", "00009000": "avatar", "00010000": "profile",
+	"00020000": "picture", "00030000": "theme", "00060000": "save",
+	"00080000": "demo", "00090000": "video", "000B0000": "update",
+	"000C0000": "trailer", "000D0000": "xbla", "000E0000": "xblig",
+	"00200000": "tv", "00300000": "music-video", "00400000": "game-video",
+	"02000000": "xblig",
 }
 var id = regexp.MustCompile("^[0-9A-F]{8}$")
 var segment = regexp.MustCompile("(?i)^Data[0-9]{4}$")
+var legacyName = regexp.MustCompile("(?i)^tu[_0-9][a-z0-9_.-]*$")
 
-func (i *Item) flag(issue string) { i.Issues = append(i.Issues, issue) }
+func (i *Item) flag(issue string) {
+	if !slices.Contains(i.Issues, issue) {
+		i.Issues = append(i.Issues, issue)
+	}
+}
 
 func inferred(p string) Item {
 	dir := path.Dir(p)
 	ct := strings.ToUpper(path.Base(dir))
 	i := Item{Path: p, Kind: "unknown"}
 	if id.MatchString(ct) {
-		i.ContentType = ct
-		if k := kinds[ct]; k != "" {
-			i.Kind = k
-		}
+		i.TypeHint = ct
 		if t := strings.ToUpper(path.Base(path.Dir(dir))); id.MatchString(t) {
-			i.TitleID = t
+			i.TitleHint = t
 		}
 	}
-	i.Sensitive = i.Kind == "save" || i.Kind == "profile"
 	for _, part := range strings.Split(dir, "/") {
 		if part == "00000001" || part == "00010000" || part == "00060000" {
 			i.Sensitive = true
 		}
 		if len(part) == 16 && part != "0000000000000000" && id.MatchString(strings.ToUpper(part[:8])) && id.MatchString(strings.ToUpper(part[8:])) {
 			i.Sensitive = true
+		}
+		if strings.EqualFold(part, "cache") && legacyName.MatchString(path.Base(p)) {
+			i.LegacyCache = true
 		}
 	}
 	return i
@@ -69,48 +85,93 @@ func Scan(root string) ([]Item, error) {
 		return nil, err
 	}
 	defer r.Close()
+	return scanRoot(context.Background(), r, nil, nil)
+}
+
+func headerStamp(info fs.FileInfo) string {
+	return fmt.Sprintf("%s/%d", stamp(info), changeNS(info))
+}
+
+func stamp(info fs.FileInfo) string {
+	return fmt.Sprintf("%s/%d/%d", fileIdentity(info), info.Size(), info.ModTime().UnixNano())
+}
+
+// Header data can be reused independently of segment changes. Never reuse
+// pair diagnostics or duplicate flags, which depend on this walk.
+func (i Item) cachedHeader(fingerprint string) Item {
+	i.Size, i.ModifiedNS = i.HeaderSize, i.HeaderModifiedNS
+	i.Fingerprint = fingerprint
+	i.Segments = nil
+	i.hasData = false
+	i.Issues = slices.DeleteFunc(slices.Clone(i.Issues), func(issue string) bool {
+		switch issue {
+		case "missing-data", "missing-segment", "unexpected-entry", "ambiguous-data", "segment-count", "segment-size", "duplicate-candidate", "pair-conflict":
+			return true
+		}
+		return false
+	})
+	return i
+}
+
+func scanRoot(ctx context.Context, r *os.Root, cached map[string]Item, progress func(bool)) ([]Item, error) {
 	tree := r.FS()
 	items := []Item{}
 	pairs := map[string]int{}
-	seen := map[[32]byte]int{}
-	err = fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !fs.ValidPath(p) {
+			return fs.ErrInvalid
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {
-			if strings.HasSuffix(strings.ToLower(p), ".data") {
-				base := p[:len(p)-5]
-				if !fs.ValidPath(base) || base == "." {
-					return nil
-				}
-				entries, err := fs.ReadDir(tree, p)
+			if !strings.HasSuffix(strings.ToLower(p), ".data") {
+				return nil
+			}
+			base := p[:len(p)-5]
+			if !fs.ValidPath(base) || base == "." {
+				return nil
+			}
+			entries, err := fs.ReadDir(tree, p)
+			if err != nil {
+				return err
+			}
+			idx, ok := pairs[base]
+			if inferred(base).TypeHint != "00007000" && (!ok || !items[idx].needsData()) && !slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return segment.MatchString(e.Name()) }) {
+				return nil
+			}
+			if !ok {
+				i := inferred(base)
+				i.Kind = "god"
+				i.flag("missing-header")
+				info, err := d.Info()
 				if err != nil {
 					return err
 				}
-				idx, ok := pairs[base]
-				if inferred(base).Kind != "god" && (!ok || items[idx].Kind != "god") && !slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return segment.MatchString(e.Name()) }) {
-					return nil
+				i.Identity = fileIdentity(info)
+				i.ModifiedNS = info.ModTime().UnixNano()
+				i.Fingerprint = stamp(info)
+				idx = len(items)
+				items = append(items, i)
+				pairs[base] = idx
+				if progress != nil {
+					progress(false)
 				}
-				if !ok {
-					i := inferred(base)
-					i.Kind = "god"
-					i.flag("missing-header")
-					items = append(items, i)
-					pairs[base] = len(items) - 1
-				}
-				i := &items[pairs[base]]
-				if i.Kind != "god" {
-					i.flag("type-conflict")
-				}
-				if err := i.segments(entries); err != nil {
-					return err
-				}
-				return fs.SkipDir
 			}
-			return nil
+			i := &items[idx]
+			if !i.needsData() {
+				i.flag("pair-conflict")
+			}
+			if err := i.segments(ctx, p, entries); err != nil {
+				return err
+			}
+			return fs.SkipDir
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -120,56 +181,57 @@ func Scan(root string) ([]Item, error) {
 			return nil
 		}
 		i := inferred(p)
-		i.Size = info.Size()
-		switch strings.ToLower(path.Ext(p)) {
-		case ".iso":
-			i.Kind = "iso"
-		case ".xex":
-			i.Kind = "xex"
-		default:
-			f, err := tree.Open(p)
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			var header [0x171a]byte
-			n, err := io.ReadFull(f, header[:])
-			if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-				return err
-			}
-			if i.parse(header[:n]) {
-				h := sha256.Sum256(header[:])
-				if idx, ok := seen[h]; ok {
-					i.flag("duplicate-candidate")
-					if !slices.Contains(items[idx].Issues, "duplicate-candidate") {
-						items[idx].flag("duplicate-candidate")
-					}
-				} else {
-					seen[h] = len(items)
-				}
-			}
-		}
-		if i.Kind == "unknown" {
-			i.flag("unsupported")
+		i.Identity = fileIdentity(info)
+		// Keep ctime out of the move fingerprint. Renaming a header
+		// changes ctime, but should still allow identity matching.
+		i.Fingerprint = stamp(info)
+		i.HeaderStamp = headerStamp(info)
+		i.HeaderSize, i.HeaderModifiedNS = info.Size(), info.ModTime().UnixNano()
+		i.Size, i.ModifiedNS = i.HeaderSize, i.HeaderModifiedNS
+
+		old, ok := cached[p]
+		reused := ok && i.Identity != "" && old.HeaderStamp == i.HeaderStamp
+		if reused {
+			i = old.cachedHeader(i.Fingerprint)
+		} else if err := i.inspect(r); err != nil {
+			return err
 		}
 		pairs[p] = len(items)
 		items = append(items, i)
+		if progress != nil {
+			progress(reused)
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	seen := map[string]int{}
 	for n := range items {
 		i := &items[n]
-		if i.Kind == "god" && !i.hasData {
+		if i.needsData() && !i.hasData {
 			i.flag("missing-data")
 		}
+		i.validate()
+		if i.ContentType == "" || i.HeaderDigest == "" || i.Validation != "metadata-validated" {
+			continue
+		}
+		key := fmt.Sprintf("%s/%d/%d", i.HeaderDigest, i.Size, len(i.Segments))
+		if idx, ok := seen[key]; ok {
+			for _, m := range []int{n, idx} {
+				items[m].flag("duplicate-candidate")
+				items[m].Validation = "duplicate-candidate"
+			}
+		} else {
+			seen[key] = n
+		}
 	}
-	return items, nil
+	return items, ctx.Err()
 }
 
-func (i *Item) segments(entries []fs.DirEntry) error {
+func (i Item) needsData() bool { return i.Kind == "god" || i.Format == "SVOD" }
 
+func (i *Item) segments(ctx context.Context, dir string, entries []fs.DirEntry) error {
 	if i.hasData {
 		i.flag("ambiguous-data")
 	}
@@ -177,8 +239,16 @@ func (i *Item) segments(entries []fs.DirEntry) error {
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int {
 		return strings.Compare(strings.ToLower(a.Name()), strings.ToLower(b.Name()))
 	})
-	count := 0
+	h := sha256.New()
+	fmt.Fprintln(h, i.Fingerprint)
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !fs.ValidPath(e.Name()) {
+			return fs.ErrInvalid
+		}
+		fmt.Fprintf(h, "%q\n", e.Name())
 		if !segment.MatchString(e.Name()) || !e.Type().IsRegular() {
 			i.flag("unexpected-entry")
 			continue
@@ -187,77 +257,46 @@ func (i *Item) segments(entries []fs.DirEntry) error {
 		if err != nil {
 			return err
 		}
-		if !strings.EqualFold(e.Name(), fmt.Sprintf("Data%04d", count)) || info.Size() == 0 {
-			if !slices.Contains(i.Issues, "missing-segment") {
-				i.flag("missing-segment")
-			}
+		fmt.Fprintln(h, stamp(info), changeNS(info))
+		if !strings.EqualFold(e.Name(), fmt.Sprintf("Data%04d", len(i.Segments))) || info.Size() == 0 {
+			i.flag("missing-segment")
 		}
-		count++
 		i.Size += info.Size()
+		i.ModifiedNS = max(i.ModifiedNS, info.ModTime().UnixNano())
+		i.Segments = append(i.Segments, path.Join(dir, e.Name()))
 	}
-	if count == 0 {
+	i.Fingerprint = fmt.Sprintf("%x", h.Sum(nil))
+	if len(i.Segments) == 0 {
 		i.flag("missing-segment")
+	}
+	if i.ExpectedSegments != 0 && uint32(len(i.Segments)) != i.ExpectedSegments {
+		i.flag("segment-count")
+	}
+	if i.ExpectedBytes != 0 && uint64(i.Size-i.HeaderSize) != i.ExpectedBytes {
+		i.flag("segment-size")
 	}
 	return nil
 }
 
-// Only shared XContent metadata is read. No license, signature or payload validation.
-func (i *Item) parse(b []byte) bool {
-	switch string(b[:min(4, len(b))]) {
-	case "LIVE", "PIRS", "CON ":
-	default:
-		if i.Kind != "unknown" {
-			i.flag("malformed")
-		}
-		return false
+func (i *Item) validate() {
+	i.Validation = "discovered"
+	if i.Format != "" {
+		i.Validation = "structurally-valid"
 	}
-	if len(b) >= 0x348 {
-		ct := binary.BigEndian.Uint32(b[0x344:])
-		i.Sensitive = i.Sensitive || ct == 1 || ct == 0x10000 || ct == 0x60000
+	if i.TitleID != "" || i.ContentType != "" {
+		i.Validation = "metadata-validated"
 	}
-	if len(b) >= 0x379 && binary.BigEndian.Uint64(b[0x371:]) != 0 {
-		i.Sensitive = true
-	}
-	if len(b) < 0x171a {
-		i.flag("malformed")
-		return false
-	}
-	declared := binary.BigEndian.Uint32(b[0x340:])
-	if declared < 0x171a || int64(declared) > i.Size {
-		i.flag("malformed")
-	}
-	hexID := func(off int) string { return fmt.Sprintf("%X", b[off:off+4]) }
-	ct, title := hexID(0x344), hexID(0x360)
-	if i.ContentType != "" && ct != i.ContentType {
-		i.flag("type-conflict")
-	}
-	i.ContentType = ct
-	i.Kind = kinds[ct]
-	if i.Kind == "" {
-		i.Kind = "unknown"
-	}
-	if title != "00000000" {
-		if i.TitleID != "" && title != i.TitleID {
-			i.flag("title-conflict")
-		}
-		i.TitleID = title
-	}
-	if media := hexID(0x354); media != "00000000" {
-		i.MediaID = media
-	}
-	i.Version = binary.BigEndian.Uint32(b[0x358:])
-	i.Disc, i.Discs = b[0x366], b[0x367]
-
-	for off := 0x411; off < 0xd11 && i.Name == ""; off += 256 {
-		var units []uint16
-		for j := off; j < off+256; j += 2 {
-			c := binary.BigEndian.Uint16(b[j:])
-			if c == 0 {
-				break
+	for _, issue := range i.Issues {
+		switch issue {
+		case "malformed", "ambiguous-data", "unexpected-entry", "pair-conflict":
+			i.Validation = "invalid"
+			return
+		case "missing-header", "missing-data", "missing-segment", "segment-count", "segment-size":
+			i.Validation = "incomplete"
+		case "unsupported":
+			if i.Validation != "incomplete" {
+				i.Validation = "unsupported"
 			}
-			units = append(units, c)
 		}
-		i.Name = strings.TrimSpace(string(utf16.Decode(units)))
 	}
-	return true
 }

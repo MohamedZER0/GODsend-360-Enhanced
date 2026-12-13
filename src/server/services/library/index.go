@@ -1,0 +1,379 @@
+package library
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/ncruces/go-sqlite3/driver"
+	_ "github.com/ncruces/go-sqlite3/embed"
+)
+
+var (
+	ErrUnavailable = errors.New("library unavailable or mount changed")
+	ErrEmpty       = errors.New("empty inventory requires explicit confirmation")
+	ErrBusy        = errors.New("another scan is running or committed first")
+)
+
+type Options struct {
+	Full, AllowEmpty, AcceptMount bool
+	Progress                      func(Report)
+}
+
+type Report struct {
+	Generation                                                          int64
+	Started                                                             time.Time
+	Duration                                                            time.Duration
+	Seen, Reused, Added, Modified, Moved, Missing, Restored, WithIssues int
+}
+
+type Index struct {
+	db   *sql.DB
+	root string
+	scan sync.Mutex
+}
+
+// Open binds one private catalog to one absolute library location. Queries
+// remain available if a previously indexed mount disappears.
+func Open(dataDir, root string) (*Index, error) {
+	if dataDir == "" || root == "" {
+		return nil, errors.New("data directory and root required")
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	data, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if data == root || strings.HasPrefix(data, root+string(filepath.Separator)) || filepath.Dir(root) == root {
+		return nil, errors.New("data directory must be outside library")
+	}
+	// Check existing ancestors before creating anything. Require canonical
+	// paths even when the final directory does not exist yet.
+	for _, p := range []string{root, data} {
+		for ; ; p = filepath.Dir(p) {
+			info, e := os.Lstat(p)
+			if e != nil && !errors.Is(e, fs.ErrNotExist) {
+				return nil, e
+			}
+			if e == nil && !info.IsDir() {
+				return nil, errors.New("expected real directory without links")
+			}
+			if filepath.Dir(p) == p {
+				break
+			}
+		}
+	}
+	dir := filepath.Join(data, "library-index")
+	if dir == root || strings.HasPrefix(root, dir+string(filepath.Separator)) {
+		return nil, errors.New("overlapping storage")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("library-index must be a private directory")
+	}
+	file := filepath.Join(dir, "catalog.sqlite")
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		st, e := os.Lstat(file + suffix)
+		if errors.Is(e, fs.ErrNotExist) {
+			continue
+		}
+		if e != nil || !st.Mode().IsRegular() || !singleLink(st) {
+			return nil, errors.New("unsafe catalog file")
+		}
+		if st.Mode().Perm() != 0600 {
+			if err := os.Chmod(file+suffix, 0600); err != nil {
+				return nil, err
+			}
+		}
+	}
+	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(file), RawQuery: "vfs=library-private&_txlock=immediate&_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite3", uri.String())
+	if err != nil {
+		return nil, err
+	}
+	// Transactions are short. The filesystem walk never holds the connection.
+	db.SetMaxOpenConns(1)
+	idx := &Index{db: db, root: root}
+	if err := idx.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return idx, nil
+}
+func (x *Index) Close() error { return x.db.Close() }
+
+var migrations = []string{
+	`CREATE TABLE catalog(singleton INTEGER PRIMARY KEY CHECK(singleton=1),root TEXT NOT NULL,mount TEXT NOT NULL DEFAULT '',generation INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE packages(id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,kind TEXT NOT NULL,title_id TEXT NOT NULL,format TEXT NOT NULL,validation TEXT NOT NULL,name TEXT NOT NULL,size INTEGER NOT NULL,duplicate INTEGER NOT NULL,missing INTEGER NOT NULL,body TEXT NOT NULL);
+ CREATE INDEX by_title ON packages(missing,title_id);
+ CREATE INDEX by_kind ON packages(missing,kind);`,
+	`CREATE TABLE scans(generation INTEGER PRIMARY KEY,report TEXT NOT NULL);
+ CREATE INDEX by_validation ON packages(missing,validation);`,
+}
+
+func (x *Index) migrate() error {
+	tx, err := x.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var v int
+	if err = tx.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
+		return err
+	}
+	if v < 0 || v > len(migrations) {
+		return fmt.Errorf("unsupported catalog version %d", v)
+	}
+	for ; v < len(migrations); v++ {
+		if _, err = tx.Exec(migrations[v]); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", v+1)); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec("INSERT OR IGNORE INTO catalog(singleton,root) VALUES(1,?)", x.root); err != nil {
+		return err
+	}
+	var bound string
+	if err = tx.QueryRow("SELECT root FROM catalog").Scan(&bound); err != nil {
+		return err
+	}
+	if bound != x.root {
+		return errors.New("catalog belongs to a different library")
+	}
+	return tx.Commit()
+}
+
+func (x *Index) LastScan(ctx context.Context) (Report, error) {
+	var r Report
+	var body string
+	if err := x.db.QueryRowContext(ctx, "SELECT report FROM scans ORDER BY generation DESC LIMIT 1").Scan(&body); err != nil {
+		return r, err
+	}
+	err := json.Unmarshal([]byte(body), &r)
+	return r, err
+}
+
+type snapshot struct {
+	generation, maxID int64
+	mount             string
+	items             map[string]Item
+	missing           map[string]bool
+}
+
+func (x *Index) load(ctx context.Context) (snapshot, error) {
+	s := snapshot{items: map[string]Item{}, missing: map[string]bool{}}
+	tx, err := x.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return s, err
+	}
+	defer tx.Rollback()
+	if err = tx.QueryRowContext(ctx, "SELECT generation,mount FROM catalog").Scan(&s.generation, &s.mount); err != nil {
+		return s, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT body,missing FROM packages")
+	if err != nil {
+		return s, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var b []byte
+		var missing bool
+		var i Item
+		if err = rows.Scan(&b, &missing); err != nil {
+			return s, err
+		}
+		if err = json.Unmarshal(b, &i); err != nil {
+			return s, err
+		}
+		s.items[i.Path] = i
+		s.missing[i.Path] = missing
+		s.maxID = max(s.maxID, i.ID)
+	}
+	return s, rows.Err()
+}
+
+func (x *Index) Scan(ctx context.Context, o Options) (rep Report, err error) {
+	if !x.scan.TryLock() {
+		return rep, ErrBusy
+	}
+	defer x.scan.Unlock()
+	rep.Started = time.Now()
+	defer func() { rep.Duration = time.Since(rep.Started) }()
+	before, err := os.Lstat(x.root)
+	if err != nil {
+		return rep, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	if !before.IsDir() {
+		return rep, ErrUnavailable
+	}
+	r, err := os.OpenRoot(x.root)
+	if err != nil {
+		return rep, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	defer r.Close()
+	st, err := r.Stat(".")
+	if err != nil || !os.SameFile(before, st) {
+		return rep, ErrUnavailable
+	}
+	s, err := x.load(ctx)
+	if err != nil {
+		return rep, err
+	}
+	mount := fileIdentity(st)
+	changed := s.mount != "" && s.mount != mount
+	if changed && !o.AcceptMount {
+		return rep, ErrUnavailable
+	}
+	var cache map[string]Item
+	if !changed && !o.Full {
+		cache = make(map[string]Item, len(s.items))
+		for p, i := range s.items {
+			if !s.missing[p] {
+				cache[p] = i
+			}
+		}
+	}
+	items, err := scanRoot(ctx, r, cache, func(hit bool) {
+		rep.Seen++
+		if hit {
+			rep.Reused++
+		}
+		if o.Progress != nil {
+			rep.Duration = time.Since(rep.Started)
+			o.Progress(rep)
+		}
+	})
+	if err != nil {
+		return rep, err
+	}
+	if err = ctx.Err(); err != nil {
+		return rep, err
+	}
+	after, err := os.Lstat(x.root)
+	if err != nil || !os.SameFile(before, after) {
+		return rep, ErrUnavailable
+	}
+	if len(items) == 0 && !o.AllowEmpty {
+		return rep, ErrEmpty
+	}
+	rep.Generation = s.generation + 1
+	err = x.publish(ctx, s, mount, items, &rep)
+	if err != nil {
+		rep.Generation = 0
+	}
+	return rep, err
+}
+
+func (x *Index) publish(ctx context.Context, s snapshot, mount string, items []Item, rep *Report) error {
+	tx, err := x.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, "UPDATE catalog SET generation=?,mount=? WHERE generation=?", rep.Generation, mount, s.generation)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return ErrBusy
+	}
+
+	// Only infer moves for an unambiguous identity whose old path disappeared.
+	present := map[string]bool{}
+	counts := map[string]int{}
+	old := map[string]string{}
+	for _, i := range items {
+		present[i.Path] = true
+		counts[i.Identity]++
+	}
+	for p, i := range s.items {
+		if s.missing[p] || i.Identity == "" {
+			continue
+		}
+		counts[i.Identity]++
+		old[i.Identity] = p
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO packages(id,path,kind,title_id,format,validation,name,size,duplicate,missing,body)
+ VALUES(?,?,?,?,?,?,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path,kind=excluded.kind,title_id=excluded.title_id,
+ format=excluded.format,validation=excluded.validation,name=excluded.name,size=excluded.size,duplicate=excluded.duplicate,missing=0,body=excluded.body`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, i := range items {
+		if len(i.Issues) > 0 {
+			rep.WithIssues++
+		}
+		prev, exists := s.items[i.Path]
+		switch {
+		case exists:
+			i.ID = prev.ID
+			if s.missing[i.Path] {
+				rep.Restored++
+			} else if i.Fingerprint != prev.Fingerprint || i.Identity != prev.Identity || i.HeaderDigest != prev.HeaderDigest || !slices.Equal(i.Segments, prev.Segments) {
+				rep.Modified++
+			}
+		case s.mount == mount && counts[i.Identity] == 2 && old[i.Identity] != "" && !present[old[i.Identity]] && s.items[old[i.Identity]].Fingerprint == i.Fingerprint && s.items[old[i.Identity]].HeaderDigest == i.HeaderDigest:
+			p := old[i.Identity]
+			i.ID = s.items[p].ID
+			present[p] = true
+			rep.Moved++
+		default:
+			s.maxID++
+			i.ID = s.maxID
+			rep.Added++
+		}
+		b, err := json.Marshal(i)
+		if err != nil {
+			return err
+		}
+		if exists && !s.missing[i.Path] {
+			last, err := json.Marshal(prev)
+			if err != nil {
+				return err
+			}
+			if string(b) == string(last) {
+				continue
+			}
+		}
+		if _, err = stmt.ExecContext(ctx, i.ID, i.Path, i.Kind, i.TitleID, i.Format, i.Validation, i.Name, i.Size, slices.Contains(i.Issues, "duplicate-candidate"), string(b)); err != nil {
+			return err
+		}
+	}
+	for p, i := range s.items {
+		if present[p] || s.missing[p] {
+			continue
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE packages SET missing=1 WHERE id=?", i.ID); err != nil {
+			return err
+		}
+		rep.Missing++
+	}
+	rep.Duration = time.Since(rep.Started)
+	b, err := json.Marshal(rep)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO scans VALUES(?,?)", rep.Generation, string(b)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

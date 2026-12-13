@@ -21,6 +21,7 @@ func syntheticHeader(content uint32, disc byte) []byte {
 	binary.BigEndian.PutUint32(h[0x354:], 0x0abc1234)
 	binary.BigEndian.PutUint32(h[0x360:], 0x4e4d080b)
 	h[0x366], h[0x367] = disc, 2
+	h[0x379] = 0x24 // STFS and SVOD descriptor length
 	if content == 0x7000 {
 		binary.BigEndian.PutUint32(h[0x3a9:], 1)
 	}

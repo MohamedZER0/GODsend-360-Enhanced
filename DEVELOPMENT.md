@@ -22,9 +22,57 @@ For a GOD pair, size includes the header and recognized data segments. Review `I
 
 Each JSON item has a slash-relative `Path`, `Kind`, hexadecimal IDs and content type when available, a display name, disc numbers, raw unsigned package version, logical byte size, sensitivity flag and issues. Zero or empty metadata can mean unknown. Keep all output private, including paths for saves. The chosen root is a trusted operator input. Use a stable read-only mount with no unrelated nested mounts.
 
-- ISO and XEX discovery uses extensions. For other files, read at most 0x171A bytes of shared LIVE, CON or PIRS metadata. Header fields take precedence over the parent directories. An installer (000B0000) is labeled `update` as a candidate only. Version alone cannot establish compatibility. The [XContentType reference](https://github.com/xenia-project/xenia/blob/master/src/xenia/xbox.h) differs from some legacy FTP labels.
-- GOD size includes the header and regular DataNNNN files. The scanner checks for a sibling directory, nonempty segments and gaps starting at Data0000. An orphan record uses the expected header path. Missing final segments, payload corruption and signature validity require deeper checks.
+- Inspect at most 0x9726 prefix bytes per regular file and up to four 28-byte ISO descriptor probes. Parse shared LIVE, CON and PIRS metadata. Header fields take precedence over the parent directories. An installer (000B0000) is labeled `update` as a candidate only. Version alone cannot establish compatibility. The [XContentType reference](https://github.com/xenia-project/xenia/blob/master/src/xenia/xbox.h) differs from some legacy FTP labels.
+- GOD size includes the header and regular DataNNNN files. The scanner checks for a sibling directory, nonempty segments and gaps starting at Data0000. An orphan record uses the expected header path. Check nonzero declared SVOD file counts and combined lengths. Missing trailing segments without declarations can escape detection.
 - A duplicate candidate shares a SHA-256 digest of the inspected prefix. No payload comparison is performed. Each path remains separate. Any scan I/O failure aborts the inventory.
+
+## Persistent offline catalog
+
+The CLI still prints an array when called with just a root. Add `-data` to maintain an index and print a scan report instead. The scanner runs as a separate process and requires no service, network, provider keys, or console. This example uses only generated placeholders. Run it in `src/server`.
+
+```sh
+data=$(mktemp -d)
+root=$(mktemp -d)
+touch "$root/sample.iso"
+go run ./cmd/library-scan -data "$data" -progress "$root"
+go run ./cmd/library-scan -data "$data" "$root"
+go run ./cmd/library-scan -data "$data" -full "$root"
+```
+
+An empty ISO is an unsupported candidate. The second scan reuses its classification. The third rereads headers and probes, without hashing entire packages. Progress goes to stderr. The final JSON includes generation, start time, duration in nanoseconds, records seen, header reuse, additions, modifications, moves, newly missing paths, restorations and records with issues. Reuse counts headers even when a segment changed. Diagnostics can overlap. Read errors return a nonzero exit and leave the preceding generation available. The Go API returns partial progress and an error. Only successful reports persist.
+
+### Storage and migrations
+
+Supply a trusted, private, persistent application directory such as `/data` on a local filesystem supporting SQLite locking. Keep the database and its journal on the same volume. The embedded SQLite driver uses wazero and builds with CGO disabled. The server and existing container entry point are unchanged.
+
+| Schema version | Tables and behavior |
+| --- | --- |
+| 1 | `catalog` binds the singleton to an absolute root, Unix device/inode and generation. `packages` stores an integer ID, unique slash-relative path, kind, title_id, format, validation, name, logical size, duplicate and missing flags, and the complete Item JSON in body. Indexes support title and kind lookups by presence. |
+| 2 | `scans` stores the successful report JSON keyed by generation. A presence/validation index supports reports. |
+
+On opening `library-index/catalog.sqlite`, the driver applies pending SQL in order and advances `PRAGMA user_version` within one transaction. It refuses newer schemas or a different root. Add future migrations at the end of the list, preserve old fixtures and test upgrades. Back up the closed database before upgrades. Downgrades require restoring the matching backup. The index contains private paths and metadata in plaintext. On Linux the catalog requires an owner-only directory (0700) and enforces 0600 on the database, rollback journal and WAL/SHM sidecars. Keep application data and its parent under trusted control. Protect backups.
+
+### Publication and recovery
+
+1. Snapshot the catalog in a short transaction. Walk the rooted tree without holding the database connection. Queries continue to see the last committed inventory. Only one scan per Index runs at once.
+2. Reuse active headers when path, device/inode, byte size and nanosecond modification time match. Linux also checks change time for headers and GOD segments, catching rewrites that restore modification time. A metadata-only change can also cause a refresh. Restat GOD segments and recompute structural and duplicate diagnostics every time. Explicit full mode handles same-stat rewrites. Segment rewrites invisible to all available stat fields require separate digest verification. Memory scales with record and segment counts, including retained missing entries, independent of payload size.
+3. Keep IDs for paths, including restored paths. Infer a move to a new path only for a unique active file identity with matching fingerprint and bounded header digest and absent original path. Ambiguous moves and cross-device copies can appear as missing plus added. A path replacement can change metadata while retaining its row ID. Treat IDs as catalog handles, never proof of byte identity.
+4. Compare the committed generation inside an immediate write transaction. A stale scanner returns ErrBusy. Publish changed rows, mark missing paths, record the report and advance the generation atomically. Cancellation and failed writes roll back. Reads may briefly wait during publication. No automatic purge occurs.
+5. Unreadable or absent roots abort. A changed Unix mount identity requires `-accept-mount`, which forces fresh reads. Zero records independently require `-allow-empty`. Confirm the mount before either option. A partially available tree on the same mount can resemble real deletions, so missing rows remain queryable. Non-Unix systems lack the Unix identity check and header reuse. Use stable canonical paths and separate read-only library and private writable data mounts without nested mounts or aliases. Do not let untrusted users modify either mount during scans.
+
+### Internal queries and updates
+
+Use `library.Open(dataDir, root)`, defer Close, and call Scan with a context and Options. LastScan returns the last committed report. The read-only Catalog interface exposes Query, Game and Stats. There is no HTTP endpoint. Query defaults to 50 results, caps pages at 500, supports offset, descending order and sorting by path, name, size, title_id, kind or validation. Search matches literal substrings in name, path and title ID with ASCII case folding. Combine kind, hex content type, title ID, format and validation filters. Use Missing for missing rows only. Filter validation by `duplicate-candidate` or `incomplete` to investigate findings. Stats includes active counts, byte totals, kinds and missing counts.
+
+Game uses authoritative Title IDs and preserves each path, edition, disc and Media ID as a separate record. Unknown IDs remain searchable outside groups. Related content is association only. Legacy Cache/TU filenames are hints. A complete TUPD prefix identifies update metadata. Potential compatibility requires trusted metadata, matching title and media, matching base version and a newer update. Known mismatches can be incompatible. Missing evidence, conflicts or unconfirmed installers yield unknown. Distinct versions are reported without activation or automatic selection. Large groups above 100,000 pair comparisons require paginated inspection.
+
+### Evidence and trust limits
+
+Discovery starts at `discovered`. Format checks can establish `structurally-valid`, and readable fields can establish `metadata-validated`. Diagnostics distinguish `invalid`, `incomplete` and `unsupported`. Matching bounded header digests, total size and segment count yield `duplicate-candidate` only. Never merge based on a Title ID or a matching header.
+
+The optional Go function `Verify(ctx, root, item, expected)` streams one selected record against operator-trusted SHA-256 hex digests keyed by relative file path, including all GOD segments. It returns an `integrity-verified` copy only for a complete match. This evidence is intentionally ephemeral. No automatic payload hashing, signature verification, internal STFS/SVOD hash-chain validation or license checks occur. Directory hints and filenames never authorize installation. Keep all inventory, saved games and profile metadata private.
+
+ISO recognition probes XDVDFS descriptors and does not extract embedded executables or establish console generation. XEX2 execution records and XBE certificates must fit the bounded prefix. Obscure or encrypted metadata, opaque cache updates, localization variants and unknown editions can remain unresolved. A zero numeric field or empty string represents unavailable metadata. No remote enrichment occurs.
 
 ## Repository audit
 
@@ -55,8 +103,8 @@ These are reference projects. Before importing code, pin and review the exact re
 
 ## Proposed architecture and delivery order
 
-1. **Read-only CLI and tests (this change).** Discover nested files, classify likely content, inspect package metadata and check GOD sibling structure. Keep each physical package separate. Skip links and special files. Keep all operations local. Report uncertainty rather than guessing missing fields.
-2. **Catalog and validation.** Store scan generations, relative paths, size, modification time, parsed fields and diagnostics in SQLite under `/data`. Commit a new generation only after a complete scan. Retain the previous catalog on interruption or an unavailable mount. Bound concurrency and header reads. Cache unchanged entries and offer explicit deep verification. Treat duplicate metadata as a candidate until a local byte digest confirms equality. Never deduplicate files automatically. Group by Title ID, retain edition, Media ID, disc number/count and package identity, and isolate unresolved records. Validate declared SVOD counts, segment sizes and hash chains separately. Expand ISO/XEX inspection with bounded readers.
+1. **Read-only CLI and tests (Phase 1).** Discover nested files, classify likely content, inspect package metadata and check GOD sibling structure. Keep each physical package separate. Skip links and special files. Keep all operations local. Report uncertainty rather than guessing missing fields.
+2. **Catalog and validation (Phase 2).** Store scan generations, relative paths, size, modification time, parsed fields and diagnostics in SQLite under `/data`. Commit a new generation only after a complete scan. Retain the previous catalog on interruption or an unavailable mount. Bound concurrency and header reads. Cache unchanged entries and offer explicit deep verification. Treat duplicate metadata as a candidate until a local byte digest confirms equality. Never deduplicate files automatically. Group by Title ID, retain edition, Media ID, disc number/count and package identity, and isolate unresolved records. Use bounded ISO/XEX inspection. Internal hash-chain verification remains future work.
 3. **Authenticated browser and API.** Serve a responsive catalog, detail pages and progress from the NAS process. Deny access until an administrator is configured. Use TLS, password hashing, expiring HttpOnly secure cookies, CSRF protection, origin checks and rate limits. Keep secrets outside source, responses and logs. Use opaque IDs and escape metadata in the UI. Restrict profile-associated data and saves by default. Reject arbitrary local paths and FTP hosts. Disable external telemetry and asset fetches.
 4. **Persistent jobs and dry runs.** Persist scans, plans, status, progress and cancellation in SQLite. Workers run independently of browser sessions. An optional read-only console comparison can report installed, missing, conflicting and unknown content. A plan lists console, exact source and destination files, bytes, capacity and blockers. Reject malformed paths, traversal, links, case collisions, incomplete packages and sensitive content. Leave TUs inactive and block unknown or incompatible versions and Media IDs.
 5. **Confirmed transfers and Aurora.** Bind explicit approval to a short-lived immutable plan and authenticated principal. Recheck the source, destination and available space immediately before writing. Require verified no-clobber semantics or refuse the transfer. Never assume an FTP existence check followed by STOR is atomic. Stream authorized GOD headers and segments or other packages directly, without ISO conversion. Verify results and flag interruptions for reconciliation before any retry. Restrict FTP to a trusted isolated LAN. Give paired Aurora clients scoped browse, plan and progress capabilities with the same confirmation policy.

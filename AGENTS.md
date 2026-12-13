@@ -1,7 +1,9 @@
 ## GODsend 360 Enhanced NAS development
 
-Read [DEVELOPMENT.md](DEVELOPMENT.md) for milestones and security boundaries. Current scope is the offline inventory command in `src/server/cmd/library-scan` and its read-only service in `src/server/services/library`. Keep it independent of HTTP, downloads, Electron, FTP and provider caches.
+Read [DEVELOPMENT.md](DEVELOPMENT.md) for milestones and security boundaries. Current scope includes the offline SQLite catalog and inventory command in `src/server/cmd/library-scan` and its read-only service in `src/server/services/library`. Keep it independent of HTTP, downloads, Electron, FTP and provider caches.
 
+- Keep SQLite in private application data outside the library. Append transactional migrations, test upgrades and retain missing records. Preserve mount and empty-scan guards. Keep query results private and update compatibility advisory. Use explicit trusted manifests for selected verification only.
+- Test scanner builds with CGO disabled, run race tests, and exercise incremental and full scans with disposable roots. Never check in SQLite files or scan reports.
 - Use Go 1.24+ and run `go test -C src/server ./...` plus the scanner checks in `.github/workflows/library.yml`. Use synthetic fixtures in temporary directories. Never scan production data, connect to a console or publish images during initial development.
 - Treat the authorized root as immutable. Use rooted file APIs, skip links and special files, bound header reads and keep generated state outside the library. Preserve all directory names, editions and discs. Flag ambiguous metadata and duplicate candidates without taking action.
 - Protect inventory paths, profiles and saves. Keep credentials and personal data out of logs, source, fixtures and external services. Never alter signatures, licenses or DRM.

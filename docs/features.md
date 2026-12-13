@@ -2,6 +2,12 @@
 
 Each item is a **high-level capability**, **how you use it**, and **how it works** under the hood.
 
+## Persistent library index
+
+- **What** — An optional local SQLite catalog, scan history, package relationships and update compatibility evidence.
+- **How** — Run `go run ./cmd/library-scan -data DATA ROOT` from `src/server`. Use a separate private data directory. See [catalog safety and recovery](../DEVELOPMENT.md#persistent-offline-catalog).
+- **How it works** — Reuse unchanged headers, check GOD segments and publish a complete generation transactionally. Query through the internal Go interface. Updates stay inactive.
+
 ## Offline library scanner
 
 - **What** — A private JSON inventory of a directory tree, including separate GOD discs, candidate duplicates and structural issues.
