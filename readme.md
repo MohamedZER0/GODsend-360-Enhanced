@@ -1,5 +1,7 @@
 # GODsend 360
 
+**Enhanced NAS development** · [Architecture and roadmap](DEVELOPMENT.md) · [Offline library scanner](docs/features.md#offline-library-scanner). The first milestone is a local Go CLI. The existing Docker image still runs the legacy backend.
+
 [![Discord](https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/d3sFnrgpJn)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/ghosty99)
 [![ETH](https://img.shields.io/badge/ETH-627EEA?style=for-the-badge&logo=ethereum&logoColor=white)](https://etherscan.io/address/0xbBef115aD853236a350EaF04777a2AdB2e7c0317)

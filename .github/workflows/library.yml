@@ -1,0 +1,26 @@
+name: Offline library inventory
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: src/server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: src/server/go.sum
+      - run: go vet ./services/library ./cmd/library-scan
+      - run: go test -race -count=1 ./services/library
+      - run: |
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/library-scan" ./cmd/library-scan
+          fixture=$(mktemp -d)
+          touch "$fixture/Game.iso"
+          "$RUNNER_TEMP/library-scan" "$fixture" | jq -e 'length == 1 and .[0].Kind == "iso" and .[0].Path == "Game.iso"'

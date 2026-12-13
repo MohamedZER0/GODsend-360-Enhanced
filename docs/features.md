@@ -2,6 +2,12 @@
 
 Each item is a **high-level capability**, **how you use it**, and **how it works** under the hood.
 
+## Offline library scanner
+
+- **What** — A private JSON inventory of a directory tree, including separate GOD discs, candidate duplicates and structural issues.
+- **How** — With Go 1.24+ in `src/server`, run `go run ./cmd/library-scan ROOT` against a trusted read-only root. Use the [synthetic example](../DEVELOPMENT.md#try-the-scanner) for development. Protect stdout and errors as sensitive data.
+- **How it works** — Inspects relative paths and bounded package headers, skips symlinks and checks GOD segment names and sizes. Runs independently of the server and exposes no HTTP route.
+
 ## Desktop app (Electron) + backend
 
 - **What:** Run the Go HTTP server with a full desktop UI - **Windows** (NSIS installer), **macOS** (DMG), or **Linux** (AppImage). Includes Xbox Library, FTP Manager, Aurora Asset Editor, ISO conversion tools, unified job queue, and one-click Aurora script deployment.
