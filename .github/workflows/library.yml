@@ -61,7 +61,7 @@ jobs:
       - run: npm ci --prefix src/nas-web --no-audit --no-fund
       - run: npm run build --prefix src/nas-web
       - name: Test authentication, API and transport
-        run: go test -C src/server -count=1 -race ./internal/nas ./cmd/godsend-nas
+        run: go test -C src/server -count=1 -race ./internal/nas ./internal/xbox ./cmd/godsend-nas
       - name: Build static Linux AMD64 NAS executable
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -C src/server -o "$RUNNER_TEMP/godsend-nas" ./cmd/godsend-nas
       - name: Desktop and mobile with temporary synthetic packages

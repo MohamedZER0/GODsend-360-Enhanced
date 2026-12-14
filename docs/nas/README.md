@@ -1,6 +1,10 @@
-# NAS library management · 0.3.0
+# NAS library management · 0.4.0
 
-The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no download, console, installation or conversion routes. The existing desktop application and Docker image have separate entry points.
+The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no download, console write, installation or conversion routes. The existing desktop application and Docker image have separate entry points.
+
+[Phase 4 vulnerability review](security-report.md)
+
+[TrueNAS deployment and recovery](deployment.md) · [Registry and security reports](registry.md) · [Xbox routes and planning](xbox.md)
 
 [Dashboard](dashboard.png) · [Library](library.png) · [Game details](details.png) · [Mobile](mobile.png) · All examples use synthetic fixtures.
 
@@ -48,7 +52,7 @@ The default listener is :8080. Use direct TLS 1.2 or newer. Forwarded headers co
 - The private library-index directory uses mode 0700. The 0600 admin.json holds a random salt and Argon2id digest (64 MiB, three iterations, two lanes). Session state stays in memory. Restart revokes it.
 - Successful login issues a fresh random 256-bit session ID. HTTPS uses a Secure, HttpOnly, SameSite Strict, host-only `__Host-nas` cookie. Sessions expire after 12 hours. Password changes revoke all sessions. Credential checks are rate limited per client and globally.
 - Host must match the configured authority. Supply the exact Origin and application/json on every POST. Include the current session's `csrf` value in `X-CSRF-Token` on every authenticated POST. Never log headers or bodies. The client renders untrusted metadata as text under a same-origin content security policy.
-- The API filters sensitive entries before totals, grouping, duplicate evidence and pagination. It exposes no file paths, source identities or fingerprints. Presentation, theme, page size and scan preferences stay in the browser. Logs show recent management actions and HTTP status only.
+- The API filters sensitive entries before totals, grouping, duplicate evidence and pagination. It excludes local source paths, filesystem identities and fingerprints. Previews include proposed console destinations. Presentation, theme, page size and scan preferences stay in the browser. Logs show recent management actions and HTTP status only.
 - A background worker owns each scan. SQLite schema 3 records jobs and prevents competing active jobs. Successful publication commits the catalog and job result together. Failures, cancellation before commit and interrupted jobs retain the previous generation. Restart marks abandoned jobs interrupted. Cancellation can lose a race with publication.
 - The dashboard distinguishes an absent root from a changed device or inode. Existing inventory stays browsable offline. Device numbers can change after container recreation and identity cannot prove volume provenance. Inspect the mount locally before approving any replacement. Approval binds to the observed identity and expires on service restart. Empty inventory requires independent approval and can mark all present entries missing.
 - Verification reports scanner findings. An external SHA-256 reference match proves only equality to that reference. Xbox signatures and internal STFS/SVOD hash chains remain unverified. No checksum submission, repair or persistent checksum results are offered here.

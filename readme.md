@@ -1,5 +1,7 @@
 # GODsend 360
 
+**[TrueNAS deployment](docs/nas/deployment.md)** · [Registry and scanning](docs/nas/registry.md) · [Read-only Xbox inventory and previews](docs/nas/xbox.md)
+
 **[NAS browser, setup and API](docs/nas/README.md)** · Separate Linux application with local administrator authentication and read-only library management.
 
 **Enhanced NAS development** · [Architecture and roadmap](DEVELOPMENT.md) · [Offline library scanner](docs/features.md#offline-library-scanner). The CLI supports an [optional persistent SQLite catalog](DEVELOPMENT.md#persistent-offline-catalog). The existing Docker image still runs the legacy backend.
@@ -112,7 +114,7 @@ The Xbox will now connect to the backend on your computer. You can browse games,
 
 The Go backend works as a standalone headless server - no Electron, no GUI, no display required. Useful for always-on home servers, NAS boxes, Raspberry Pi, Docker, or any Windows / macOS / Linux host you want to run unattended.
 
-Download a **platform-matched backend binary** from the table below (or a desktop AppImage/DMG if you prefer the full app), or build from source with Go 1.21+. Configure via environment variables, run the binary, and point your Xbox at it.
+Download a **platform-matched backend binary** from the table below (or a desktop AppImage/DMG if you prefer the full app), or build from source with Go 1.26+. Configure via environment variables, run the binary, and point your Xbox at it.
 
 | Platform | Download |
 | --- | --- |
@@ -177,7 +179,7 @@ The Library view above runs on the app's built-in fixture library, a sample Auro
 
 ## Building & repository structure
 
-Requires **Go 1.21+** and **Node.js 18+**. Quick start: `npm install && npm run build`. Backend only: `npm run build:server:all`.
+Requires **Go 1.26+** and **Node.js 18+**. Quick start: `npm install && npm run build`. Backend only: `npm run build:server:all`.
 
 **[Full build instructions, npm scripts, and repo layout](docs/building.md)**
 

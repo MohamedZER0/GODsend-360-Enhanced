@@ -1,0 +1,45 @@
+services:
+  nas:
+    image: "${NAS_IMAGE:?Set NAS_IMAGE to an approved version or digest}"
+    platform: linux/amd64
+    user: "${NAS_UID:-568}:${NAS_GID:-568}"
+    command: ["-origin", "${NAS_ORIGIN:?Set the public HTTPS origin}", "-cert", "/tls/tls.crt", "-key", "/tls/tls.key"]
+    environment:
+      NAS_ORIGIN: "${NAS_ORIGIN}"
+      NAS_CA: /tls/ca.crt
+      NAS_PROXY_IP: "${NAS_PROXY_IP:-}"
+      NAS_XBOX_ENDPOINT: "${NAS_XBOX_ENDPOINT:-}"
+      NAS_XBOX_PASSIVE: "${NAS_XBOX_PASSIVE:-}"
+      TZ: "${TZ:-UTC}"
+    ports:
+      - "${NAS_BIND:-127.0.0.1}:${NAS_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: "${NAS_LIBRARY:?Provide a library directory}"
+        target: /library
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${NAS_DATA:?Provide a private writable directory}"
+        target: /data
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${NAS_TLS:?Provide a certificate directory}"
+        target: /tls
+        read_only: true
+        bind: {create_host_path: false}
+    tmpfs:
+      - /temp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cpus: 2
+    mem_limit: 1g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

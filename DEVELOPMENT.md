@@ -1,5 +1,9 @@
 # GODsend 360 Enhanced development guide
 
+## Phase 4 deployment and comparison
+
+[Deployment](docs/nas/deployment.md) · [Registry controls](docs/nas/registry.md) · [Console contract](docs/nas/xbox.md). The dedicated image embeds the NAS client and runs a static Go process. A TLS boundary checks direct or mutually authenticated proxy access. Authenticated requests can explicitly list one operator-pinned console. The inventory lives in memory. The planner reopens selected catalog sources through rooted APIs and returns advisory results only. No transfer worker or console write route exists.
+
 ## Phase 3 architecture
 
 [Build, security, API and screenshots](docs/nas/README.md). The Linux godsend-nas command embeds src/nas-web and owns TLS, shutdown and exclusive service startup. internal/nas enforces authentication and projects filtered catalog queries into HTTP responses. services/library owns SQLite, filesystem checks and cancellable scan jobs independently of HTTP. The legacy server remains separate.
@@ -8,7 +12,7 @@ The first milestone is **offline inventory**. The scanner runs independently of 
 
 ## Try the scanner
 
-From the repository root with Go 1.24 or newer, run against a disposable synthetic directory. Keep paths and output private. The example uses an empty ISO placeholder to exercise discovery.
+From the repository root with Go 1.26 or newer, run against a disposable synthetic directory. Keep paths and output private. The example uses an empty ISO placeholder to exercise discovery.
 
 ```sh
 cd src/server
@@ -111,7 +115,7 @@ These are reference projects. Before importing code, pin and review the exact re
 1. **Read-only CLI and tests (Phase 1).** Discover nested files, classify likely content, inspect package metadata and check GOD sibling structure. Keep each physical package separate. Skip links and special files. Keep all operations local. Report uncertainty rather than guessing missing fields.
 2. **Catalog and validation (Phase 2).** Store scan generations, relative paths, size, modification time, parsed fields and diagnostics in SQLite under `/data`. Commit a new generation only after a complete scan. Retain the previous catalog on interruption or an unavailable mount. Bound concurrency and header reads. Cache unchanged entries and offer explicit deep verification. Treat duplicate metadata as a candidate until a local byte digest confirms equality. Never deduplicate files automatically. Group by Title ID, retain edition, Media ID, disc number/count and package identity, and isolate unresolved records. Use bounded ISO/XEX inspection. Internal hash-chain verification remains future work.
 3. **Authenticated browser and API (implemented).** Serve a responsive catalog, detail pages and progress from the NAS process. Deny access until an administrator is configured. Use TLS, password hashing, expiring HttpOnly secure cookies, CSRF protection, origin checks and rate limits. Keep secrets outside source, responses and logs. Use opaque IDs and escape metadata in the UI. Restrict profile-associated data and saves by default. Reject arbitrary local paths and FTP hosts. Disable external telemetry and asset fetches.
-4. **Persistent jobs and dry runs.** Extend persistent scan jobs to cover plans, progress and cancellation in SQLite. Workers run independently of browser sessions. An optional read-only console comparison can report installed, missing, conflicting and unknown content. A plan lists console, exact source and destination files, bytes, capacity and blockers. Reject malformed paths, traversal, links, case collisions, incomplete packages and sensitive content. Leave TUs inactive and block unknown or incompatible versions and Media IDs.
+4. **Deployment and read-only previews (implemented).** Persistent scans are independent of the browser. Console snapshots and advisory plans are ephemeral. Preview revalidates package IDs and identifies capacity, compatibility and target conflicts. Strong identity evidence remains unavailable from standard FTP listings.
 5. **Confirmed transfers and Aurora.** Bind explicit approval to a short-lived immutable plan and authenticated principal. Recheck the source, destination and available space immediately before writing. Require verified no-clobber semantics or refuse the transfer. Never assume an FTP existence check followed by STOR is atomic. Stream authorized GOD headers and segments or other packages directly, without ISO conversion. Verify results and flag interruptions for reconciliation before any retry. Restrict FTP to a trusted isolated LAN. Give paired Aurora clients scoped browse, plan and progress capabilities with the same confirmation policy.
 6. **Release engineering.** On approved version tags after CI, build Linux AMD64, smoke-test as non-root, generate an SBOM, scan the image, include licenses and publish version and commit tags to GHCR with a recorded digest. Limit package write permissions to the release job. Keep deployment a separate manual decision.
 

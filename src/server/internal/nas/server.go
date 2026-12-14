@@ -19,7 +19,7 @@ import (
 	"godsend/services/library"
 )
 
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 type event struct {
 	At     time.Time `json:"at"`
@@ -55,7 +55,7 @@ func decode(w http.ResponseWriter, r *http.Request, value any) bool {
 	return true
 }
 
-func New(idx *library.Index, auth *Auth, origin string, assets fs.FS) (*Server, error) {
+func New(idx *library.Index, auth *Auth, origin string, assets fs.FS, console ...*Console) (*Server, error) {
 	u, err := url.Parse(origin)
 	if err != nil || u.Hostname() == "" || u.User != nil || origin != u.Scheme+"://"+u.Host || u.Scheme != "https" && u.Scheme != "http" || (u.Scheme == "https") != auth.secure {
 		return nil, errors.New("invalid origin")
@@ -72,6 +72,9 @@ func New(idx *library.Index, auth *Auth, origin string, assets fs.FS) (*Server, 
 	auth.Register(mux)
 	j.register(mux)
 	registerCatalog(mux, idx)
+	if len(console) > 0 {
+		console[0].register(mux, idx, j)
+	}
 	mux.HandleFunc("GET /api/v1/dashboard", func(w http.ResponseWriter, r *http.Request) {
 		stats, err := publicStats(r.Context(), idx)
 		if err != nil {
