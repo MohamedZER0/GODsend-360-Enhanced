@@ -161,3 +161,52 @@ func TestUnknownUpdateEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowsePrivacy(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	putFixture(t, root, "private-location/public", syntheticHeader(2, 1))
+	putFixture(t, root, "00000001/private-location/profile-copy", syntheticHeader(2, 1))
+	putFixture(t, root, "save", syntheticHeader(1, 1))
+	putFixture(t, root, "profile", syntheticHeader(0x10000, 1))
+	idx, err := Open(t.TempDir(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err = idx.Scan(ctx, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := idx.Browse(ctx, Filter{Limit: 1})
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Validation != "metadata-validated" || len(page.Items[0].Issues) != 0 {
+		t.Fatalf("visible page %+v %v", page, err)
+	}
+	for _, f := range []Filter{{IssuesOnly: true}, {Search: "private-location"}, {Kind: "save"}, {Validation: "duplicate-candidate"}} {
+		p, err := idx.Browse(ctx, f)
+		if err != nil || p.Total != 0 {
+			t.Errorf("private match %+v %v", p, err)
+		}
+	}
+	if _, err := idx.Browse(ctx, Filter{Sort: "path"}); err == nil {
+		t.Error("path ordering allowed")
+	}
+	stats, err := idx.BrowseStats(ctx)
+	if err != nil || stats.Packages != 1 || stats.Titles != 1 || stats.Duplicates != 0 || stats.Bytes != 0xa000 || len(stats.ByKind) != 1 {
+		t.Errorf("private stats %+v %v", stats, err)
+	}
+	g, err := idx.BrowseGame(ctx, "4e4d080b")
+	if err != nil || len(g.Related) != 1 || g.Related[0].Sensitive {
+		t.Errorf("game: %+v %v", g, err)
+	}
+	all, err := idx.Query(ctx, Filter{})
+	if err != nil || all.Total != 4 {
+		t.Fatalf("internal query %+v %v", all, err)
+	}
+	for _, it := range all.Items {
+		if it.Sensitive {
+			if _, _, err := idx.BrowsePackage(ctx, it.ID); !errors.Is(err, sql.ErrNoRows) {
+				t.Errorf("private package accessible %d: %v", it.ID, err)
+			}
+		}
+	}
+}

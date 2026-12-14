@@ -1,6 +1,7 @@
 ## GODsend 360 Enhanced NAS development
 
 Read [DEVELOPMENT.md](DEVELOPMENT.md) for milestones and security boundaries. Current scope includes the offline SQLite catalog and inventory command in `src/server/cmd/library-scan` and its read-only service in `src/server/services/library`. Keep it independent of HTTP, downloads, Electron, FTP and provider caches.
+- For NAS changes follow [the NAS contract](docs/nas/README.md). Keep the dedicated server separate from legacy services, filter sensitive data before pagination and run the browser tests with a freshly embedded client.
 
 - Keep SQLite in private application data outside the library. Append transactional migrations, test upgrades and retain missing records. Preserve mount and empty-scan guards. Keep query results private and update compatibility advisory. Use explicit trusted manifests for selected verification only.
 - Test scanner builds with CGO disabled, run race tests, and exercise incremental and full scans with disposable roots. Never check in SQLite files or scan reports.

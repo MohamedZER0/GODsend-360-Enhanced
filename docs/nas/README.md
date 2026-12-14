@@ -1,0 +1,86 @@
+# NAS library management · 0.3.0
+
+The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no download, console, installation or conversion routes. The existing desktop application and Docker image have separate entry points.
+
+[Dashboard](dashboard.png) · [Library](library.png) · [Game details](details.png) · [Mobile](mobile.png) · All examples use synthetic fixtures.
+
+## Build and test
+
+Use Go 1.26, Node 24 and a local Chromium executable on Linux. Rebuild the client before compiling the executable whenever frontend sources change. The server embeds the output at compile time.
+
+```bash
+mkdir -p dist
+npm ci --prefix src/nas-web
+npm run build --prefix src/nas-web
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -C src/server -o ../../dist/godsend-nas ./cmd/godsend-nas
+go vet -C src/server ./...
+go test -C src/server -race ./...
+NAS_BINARY="$PWD/dist/godsend-nas" CHROMIUM_PATH="$(command -v chromium)" npm test --prefix src/nas-web
+```
+
+The race run needs a native C toolchain. Playwright creates disposable storage, generates synthetic packages and starts a loopback server. Set SCREENSHOT_DIR to an absolute directory to capture the review images.
+
+## First run and recovery
+
+Use an unprivileged service account. Mount the library read-only at `/library` and private persistent storage separately at `/data`. Override with `-library` and `-data` consistently for every command. Restrict access to backups, private keys and the entire data directory. Use a local filesystem with SQLite locking. Run a single service per catalog.
+
+With the service stopped, run the following in Bash as the service account. Set ADMIN_NAME to your chosen username. Supply 1–64 ASCII letters, digits, underscores, dots or hyphens. Choose a unique password of 12–1024 bytes. Disable shell tracing.
+
+```bash
+set +x
+read -rsp 'New administrator password ' secret
+printf '%s' "$secret" | dist/godsend-nas -admin-init "$ADMIN_NAME"
+unset secret
+```
+
+Initialization refuses an existing account. For lost passwords stop the service, repeat the command with `-admin-reset` in place of `-admin-init`, then restart and sign in again. Reset requires an existing account. Protect local command access as an administrator privilege. There is no HTTP setup or reset route.
+
+Set ORIGIN to the exact HTTPS browser origin including any nonstandard port and no trailing slash. Use a matching trusted certificate chain and private key. For example, with externally configured variables run
+
+```bash
+dist/godsend-nas -listen :8080 -origin "$ORIGIN" -cert "$TLS_CERT" -key "$TLS_KEY"
+```
+
+The default listener is :8080. Use direct TLS 1.2 or newer. Forwarded headers confer no trust. For isolated development only, `-local-http -listen 127.0.0.1:8080 -origin http://127.0.0.1:8080` permits HTTP on loopback. Never forward that listener. SIGINT and SIGTERM initiate graceful shutdown.
+
+## Security and data flow
+
+- The private library-index directory uses mode 0700. The 0600 admin.json holds a random salt and Argon2id digest (64 MiB, three iterations, two lanes). Session state stays in memory. Restart revokes it.
+- Successful login issues a fresh random 256-bit session ID. HTTPS uses a Secure, HttpOnly, SameSite Strict, host-only `__Host-nas` cookie. Sessions expire after 12 hours. Password changes revoke all sessions. Credential checks are rate limited per client and globally.
+- Host must match the configured authority. Supply the exact Origin and application/json on every POST. Include the current session's `csrf` value in `X-CSRF-Token` on every authenticated POST. Never log headers or bodies. The client renders untrusted metadata as text under a same-origin content security policy.
+- The API filters sensitive entries before totals, grouping, duplicate evidence and pagination. It exposes no file paths, source identities or fingerprints. Presentation, theme, page size and scan preferences stay in the browser. Logs show recent management actions and HTTP status only.
+- A background worker owns each scan. SQLite schema 3 records jobs and prevents competing active jobs. Successful publication commits the catalog and job result together. Failures, cancellation before commit and interrupted jobs retain the previous generation. Restart marks abandoned jobs interrupted. Cancellation can lose a race with publication.
+- The dashboard distinguishes an absent root from a changed device or inode. Existing inventory stays browsable offline. Device numbers can change after container recreation and identity cannot prove volume provenance. Inspect the mount locally before approving any replacement. Approval binds to the observed identity and expires on service restart. Empty inventory requires independent approval and can mark all present entries missing.
+- Verification reports scanner findings. An external SHA-256 reference match proves only equality to that reference. Xbox signatures and internal STFS/SVOD hash chains remain unverified. No checksum submission, repair or persistent checksum results are offered here.
+
+## HTTP contract
+
+GET /healthz and GET /readyz are public minimal probes. Readiness returns 503 before setup. Static assets are public. The table uses the prefix `/api/v1`. Only session inspection and login are public API operations. POST bodies use JSON objects, including `{}` for empty actions.
+
+| Method | Route | Request or result |
+| --- | --- | --- |
+| GET | /auth/session | configured, authenticated and, when signed in, username, csrf and expires |
+| POST | /auth/login | username and password return session information and set a cookie |
+| POST | /auth/logout | End this session |
+| POST | /auth/revoke | End other sessions |
+| POST | /auth/password | currentPassword and newPassword require a fresh login on success |
+| GET | /dashboard | stats, availability, version, current and last jobs, lastIndexedAt and conditional mountConfirmation |
+| GET | /library/statistics | packages, distinct titles, bytes, byKind, duplicates, incomplete, invalid and missing |
+| GET | /library | Filtered package items and total |
+| GET | /library/issues | Same page contract restricted to findings |
+| GET | /library/packages/{id} | One visible package by positive decimal catalog ID |
+| GET | /library/games/{titleId} | Eight hex digits return titleId, bases, related, updateVersions and matches |
+| GET | /scans | Recent jobs in items, up to 100 |
+| POST | /scans | Required boolean full, optional allowEmpty, acceptMount and mountConfirmation. Returns 202 and job |
+| GET | /scans/{id} | Job by positive decimal ID |
+| POST | /scans/{id}/cancel | Request cancellation of this running job |
+| GET | /logs | Recent in-memory items with at, action and status |
+| GET | /settings | Read-only version, storage, library policy and secure flag |
+
+List routes accept limit (1–500, default 50), offset (default 0), search, kind (including games and other), format, validation, contentType and titleId (eight hex digits each). Sort with `sort=name|size|kind|title_id|validation|id` and `desc=true|false`. Default results cover present packages. Request `missing=true` separately for missing rows. Send each parameter once.
+
+Package fields include id, name, publisher, kind, format, contentType, titleId, mediaId, contentId, titleHint, typeHint, disc, discs, version, baseVersion, size in bytes, modifiedAt, validation, issues, legacyCache, updateConfirmed and missing. Directory hints are provisional. Missing metadata may be empty or zero. Matches pair baseId and updateId with compatibility and reason. Unknown evidence stays unknown. No result authorizes installation.
+
+Poll the job returned by POST with `{"full":false}` for incremental scans or `{"full":true}` for a full read. Jobs expose id, full, status, started, durationMs, seen and an optional error code. Status progresses from running to completed, failed, interrupted or canceled. For a verified replacement send acceptMount true with the latest dashboard mountConfirmation. Only send allowEmpty true after separately verifying an intentionally empty library.
+
+Clients should handle 400 for invalid input, 401 for authentication, 403 for request protection, 404 for unavailable records, 405 for unsupported methods, 409 for conflicts, 415 for content type, 429 for throttling and 5xx for service errors. Refresh session state on expiry. Never automatically retry an approval.
