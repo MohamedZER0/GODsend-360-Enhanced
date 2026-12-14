@@ -40,6 +40,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { Library } from './Library'
+import { Xbox } from './Xbox'
 import { api, bytes, session, when, messages, type Session, type Dashboard, type Job } from './api'
 import './style.css'
 
@@ -55,6 +56,7 @@ const nav: [string, string, LucideIcon][] = [
   ['update', 'Title Updates', FileUp],
   ['avatar', 'Avatar Items', Shirt],
   ['other', 'Other Content', Shapes],
+  ['xbox', 'Xbox 360', Joystick],
   ['verification', 'Library Verification', ShieldCheck],
   ['history', 'Scan History', History],
   ['logs', 'Logs', ScrollText],
@@ -462,6 +464,8 @@ function Workspace({ user, update }: { user: Session; update: (s: Session) => vo
             !err && <p role="status">Loading catalog…</p>
           ) : key === 'dashboard' ? (
             <Overview data={data} jobs={jobs} />
+          ) : key === 'xbox' ? (
+            <Xbox key={data.lastIndexedAt} route={route} />
           ) : key === 'history' ? (
             <HistoryPanel jobs={jobs} />
           ) : key === 'logs' ? (

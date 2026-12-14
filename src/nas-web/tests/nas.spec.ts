@@ -12,7 +12,7 @@ async function capture(page: Page, filename: string) {
   await page.screenshot({
     path: join(dir, filename),
     animations: 'disabled',
-    fullPage: filename === 'mobile.png',
+    fullPage: filename.endsWith('mobile.png'),
   })
 }
 
@@ -81,6 +81,9 @@ test('administrator runs a full scan, reviews issues, changes presentation and s
   await page.getByLabel('Username').fill(nas.username)
   await page.getByLabel('Password').fill(nas.password)
   await page.getByRole('button', { name: 'Sign in' }).click()
+  await page.getByRole('link', { name: 'Xbox 360', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Console access disabled' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Read inventory' })).toHaveCount(0)
   await page.getByRole('button', { name: 'Scan library' }).click()
   await page.getByLabel('Scan mode').selectOption('full')
   await page.getByRole('button', { name: 'Start scan' }).click()
@@ -110,3 +113,141 @@ test('administrator runs a full scan, reviews issues, changes presentation and s
   await expect(page.getByLabel('Username')).toBeVisible()
   expect((await page.request.get(nas.origin + '/api/v1/dashboard')).status()).toBe(401)
 })
+
+for (const mobile of [false, true]) {
+  test.describe(mobile ? 'Mobile console' : 'Desktop console', () => {
+    test.use({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 960 },
+      isMobile: mobile,
+      hasTouch: mobile,
+    })
+    test('manual inventory and blocked installation preview', async ({ page, nas }) => {
+      const endpoint = 'console.example:21'
+      const drive = 'Hdd1'
+      const comparison = ['missing', 'unknown', 'partial', 'conflict', 'missing', 'unknown'].map(
+        (status, i) => ({
+          id: i + 1,
+          kind: ['god', 'update', 'god', 'dlc', 'xbla', 'avatar'][i],
+          name: [
+            'Verdant Circuit',
+            'Verdant Circuit · Update',
+            'Ember Vale',
+            'Aether Junction · Expansion',
+            'Blue Meridian',
+            'Moonlit Run · Outfit',
+          ][i],
+          titleId: '4E00010' + (i === 1 ? 0 : i),
+          mediaId: 'C4000010',
+          disc: i === 0 ? 1 : 0,
+          discs: i === 0 ? 2 : 0,
+          size: [6700, 12, 4210, 135, 832, 2][i] * 1048576,
+          validation: 'metadata-validated',
+          drive: status === 'missing' ? '' : drive,
+          status,
+        }),
+      )
+      const inventory = {
+        drives: [{ name: drive, freeBytes: null }],
+        items: comparison
+          .filter((p) => p.drive)
+          .map((p) => ({ ...p, partial: p.status === 'partial' })),
+      }
+      const actions: string[] = []
+      let configured = false,
+        connected = false,
+        read = false
+      await page.route('**/api/v1/xbox**', async (route) => {
+        const req = route.request(),
+          action = new URL(req.url()).pathname.split('/').pop()!
+        if (action !== 'xbox') {
+          actions.push(action)
+          expect(req.method()).toBe('POST')
+          expect(req.headers()['x-csrf-token']).toBeTruthy()
+        }
+        if (action === 'configure') configured = true
+        if (action === 'test') connected = true
+        if (action === 'inventory') read = true
+        if (action === 'plan') {
+          expect(req.postDataJSON()).toEqual({ drive, packageIds: [1, 2] })
+          const destination = 'Hdd1/Content/0000000000000000/4E000100/'
+          return route.fulfill({
+            json: {
+              console: endpoint,
+              drive,
+              freeBytes: null,
+              totalBytes: comparison[0].size + comparison[1].size,
+              blockers: ['#2 update compatibility unknown'],
+              warnings: ['Available capacity unknown.'],
+              items: [
+                {
+                  ...comparison[0],
+                  destination: destination + '00007000/Sample1',
+                  dataDirectory: destination + '00007000/Sample1.data',
+                },
+                {
+                  ...comparison[1],
+                  destination: destination + '000B0000/Sample2',
+                  compatibility: 'unknown',
+                  reason: 'Insufficient evidence',
+                },
+              ],
+            },
+          })
+        }
+        if (action === 'remove') configured = connected = read = false
+        return route.fulfill({
+          json: {
+            enabled: true,
+            endpoint,
+            configured,
+            status: connected ? 'connected' : configured ? 'configured' : 'unconfigured',
+            ...(read ? { inventory, comparison, observed: '2026-01-12T10:32:00Z' } : {}),
+          },
+        })
+      })
+      await page.goto(nas.origin)
+      await page.getByLabel('Username').fill(nas.username)
+      await page.getByLabel('Password').fill(nas.password)
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      const link = (name: string) => page.getByRole('link', { name, exact: true })
+      await button('Sign in').click()
+      if (mobile) await button('Open navigation').click()
+      await link('Xbox 360').click()
+      await page.getByLabel('FTP username').fill('fixture')
+      await page.getByLabel('FTP password').fill(crypto.randomUUID())
+      expect(actions).toEqual([])
+      await button('Save credentials').click()
+      await expect(page.getByLabel('FTP password')).toHaveValue('')
+      await button('Test connection').click()
+      await expect(page.getByText('Last check passed')).toBeVisible()
+      await button('Read inventory').click()
+      await link('Installed Games').click()
+      await expect(page.getByText('Partial', { exact: true })).toBeVisible()
+      await link('Storage').click()
+      await expect(page.getByText('Free space unknown')).toBeVisible()
+      await link('Library Comparison').click()
+      await expect(
+        page.locator('.xbox-row').getByText('Potentially conflicting', { exact: true }),
+      ).toBeVisible()
+      await capture(page, mobile ? 'xbox-mobile.png' : 'xbox.png')
+      await link('Installation Preview').click()
+      await expect(button('Build preview')).toBeDisabled()
+      await page.getByLabel('Destination drive').selectOption(drive)
+      await page.getByLabel('Select Verdant Circuit #1').check()
+      await page.getByLabel('Select Verdant Circuit · Update #2').check()
+      await button('Build preview').click()
+      await expect(page.getByRole('alert')).toContainText('update compatibility unknown')
+      await expect(page.getByText(/Sample1.data/)).toBeVisible()
+      await expect(page.getByRole('button', { name: /install|transfer/i })).toHaveCount(0)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+        true,
+      )
+      if (!mobile) await capture(page, 'preview.png')
+      await link('Connection').click()
+      page.once('dialog', (d) => d.accept())
+      await button('Remove configuration').click()
+      await expect(button('Save credentials')).toBeVisible()
+      expect(actions).toEqual(['configure', 'test', 'inventory', 'plan', 'remove'])
+    })
+  })
+}

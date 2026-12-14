@@ -11,6 +11,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Added Enhanced NAS 0.4.0 with a dedicated non-root image, TrueNAS Compose example, protected registry workflow, mutual TLS proxy mode, read-only Xbox inventory and dry-run previews. Updated the shared Go toolchain and dependencies.
 - Added the independent NAS 0.3.0 server, local administrator authentication, responsive browser, persistent scan jobs and synthetic browser tests.
 - Added optional SQLite indexing, incremental scans, bounded metadata readers, game and update queries, and explicit digest verification to support offline library review.
 

@@ -1,0 +1,113 @@
+name: NAS image
+on:
+  push:
+    branches: [main, enhanced/phase-4-nas-deployment]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Approve publication from main only
+        type: choice
+        options: [validate, preview, stable]
+        default: validate
+        required: true
+      latest:
+        description: Also promote this explicitly approved stable release to latest
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/mohamedzer0/godsend-360-enhanced
+
+jobs:
+  validate:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      image_id: ${{ steps.build.outputs.image_id }}
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: build
+        name: Build Linux AMD64 image
+        run: |
+          version=$(sed -nE 's/^const Version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' src/server/internal/nas/server.go)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          docker buildx build --platform linux/amd64 --load --provenance=false \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$version" \
+            -f Dockerfile.nas -t "nas:$GITHUB_SHA" .
+          docker image inspect "nas:$GITHUB_SHA" --format 'image_id={{.Id}}' | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+      - name: Verify NAS lifecycle with temporary mounts
+        run: bash scripts/test-nas.sh "nas:$GITHUB_SHA"
+      - name: Scan dependencies and runtime and generate CycloneDX SBOMs
+        run: bash scripts/scan-nas.sh "nas:$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: nas-security-${{ github.sha }}
+          path: reports/
+          if-no-files-found: error
+      - name: Save tested image for approved dispatch
+        if: github.event_name == 'workflow_dispatch' && inputs.channel != 'validate'
+        run: docker save "nas:$GITHUB_SHA" -o nas.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'workflow_dispatch' && inputs.channel != 'validate'
+        with:
+          name: nas-tested
+          path: nas.tar
+          retention-days: 1
+
+  publish:
+    needs: validate
+    if: >-
+      github.repository == 'MohamedZER0/GODsend-360-Enhanced' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      (inputs.channel == 'preview' || inputs.channel == 'stable')
+    environment: nas-publish
+    concurrency: nas-publication
+    permissions:
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nas-tested
+      - name: Check tested image identity
+        env:
+          EXPECTED_ID: ${{ needs.validate.outputs.image_id }}
+        run: |
+          docker load -i nas.tar
+          test "$(docker image inspect "nas:$GITHUB_SHA" --format '{{.Id}}')" = "$EXPECTED_ID"
+      - name: Publish approved tags and record registry digests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          LATEST: ${{ inputs.latest }}
+        run: |
+          trap 'docker logout ghcr.io' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tags=("sha-$GITHUB_SHA")
+          if [[ "$CHANNEL" == stable ]]; then
+            tags+=("v$VERSION")
+            if [[ "$LATEST" == true ]]; then tags+=(latest); fi
+          else
+            tags+=("v$VERSION-preview.$GITHUB_RUN_NUMBER" preview)
+          fi
+          for tag in "${tags[@]}"; do
+            docker tag "nas:$GITHUB_SHA" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag" | tee push.log
+            digest=$(sed -nE "s/.*digest: (sha256:[0-9a-f]{64}).*/\1/p" push.log)
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "$IMAGE:$tag@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

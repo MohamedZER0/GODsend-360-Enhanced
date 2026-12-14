@@ -35,6 +35,13 @@ export type Dashboard = {
 }
 export const messages: Record<string, string> = {
   invalid_credentials: 'Check your username and password.',
+  catalog_unavailable: 'Check the library mount and wait for active scans to finish.',
+  invalid_plan: 'Selection rejected. Check each source and the destination drive.',
+  xbox_disabled: 'The console endpoint is disabled.',
+  xbox_unconfigured: 'Save console credentials first.',
+  inventory_required: 'Read a fresh inventory before previewing.',
+  xbox_failed: 'Unable to read the console. Check the server configuration and credentials.',
+  xbox_busy: 'Another console request is running.',
   invalid_password: 'Use a different password of at least 12 characters.',
   rate_limited: 'Too many attempts. Wait a minute before trying again.',
   auth_unavailable: 'Administrator access is unavailable. Check the local configuration.',

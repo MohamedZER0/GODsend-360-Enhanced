@@ -2,6 +2,10 @@
 
 Each item is a **high-level capability**, **how you use it**, and **how it works** under the hood.
 
+## Xbox inventory and installation preview
+
+[Configure one approved endpoint](nas/xbox.md), explicitly read its public listings and select indexed packages and a drive. The planner checks source metadata, capacity and destination occupancy without transferring packages.
+
 ## Authenticated NAS browser
 
 [Initialize a local administrator](nas/README.md), sign in over HTTPS and start a scan from the dashboard. Browse packages and related games, review findings and manage sessions. The standalone Go process serves local React assets and records scan jobs in SQLite so closing the browser leaves the scan running.

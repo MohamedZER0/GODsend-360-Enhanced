@@ -1,0 +1,13 @@
+**
+!LICENSE
+!src/nas-web/package*.json
+!src/nas-web/index.html
+!src/nas-web/tsconfig.json
+!src/nas-web/src/**
+!src/server/go.mod
+!src/server/go.sum
+!src/server/cmd/godsend-nas/*.go
+!src/server/cmd/godsend-nas/web/README.md
+!src/server/services/library/*.go
+!src/server/internal/**/*.go
+**/*_test.go

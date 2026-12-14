@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -41,7 +42,7 @@ func main() {
 
 func run() error {
 	addr := flag.String("listen", ":8080", "listen address")
-	origin := flag.String("origin", "", "exact browser origin including scheme and non-default port")
+	origin := flag.String("origin", os.Getenv("NAS_ORIGIN"), "exact browser origin including scheme and non-default port")
 	root := flag.String("library", "/library", "read-only source")
 	data := flag.String("data", "/data", "private persistent data")
 	cert := flag.String("cert", "", "TLS certificate chain")
@@ -49,7 +50,12 @@ func run() error {
 	local := flag.Bool("local-http", false, "allow HTTP only on a literal loopback address")
 	create := flag.String("admin-init", "", "create the first administrator from stdin")
 	reset := flag.String("admin-reset", "", "offline recovery from stdin")
+	probe := flag.Bool("healthcheck", false, "verify local container HTTPS")
+	ca := flag.String("ca", os.Getenv("NAS_CA"), "health check trust bundle")
 	flag.Parse()
+	if *probe {
+		return health(*origin, *ca)
+	}
 	if flag.NArg() != 0 || *create != "" && *reset != "" {
 		return errors.New("invalid arguments")
 	}
@@ -96,12 +102,30 @@ func run() error {
 		return errors.New("administrator record unavailable")
 	}
 	assets, _ := fs.Sub(bundle, "web/dist")
-	app, err := nas.New(idx, auth, *origin, assets)
+	console, err := nas.OpenConsole(dir, os.Getenv("NAS_XBOX_ENDPOINT"), os.Getenv("NAS_XBOX_PASSIVE"))
+	if err != nil {
+		return errors.New("invalid console configuration")
+	}
+	app, err := nas.New(idx, auth, *origin, assets, console)
 	if err != nil {
 		return errors.New("cannot start NAS application: check origin, catalog and embedded UI build")
 	}
 	defer app.Close()
-	srv := &http.Server{Addr: *addr, Handler: app, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, ErrorLog: log.New(io.Discard, "", 0)}
+	var peer netip.Addr
+	transport := &tls.Config{MinVersion: tls.VersionTLS12}
+	if ip := os.Getenv("NAS_PROXY_IP"); ip != "" {
+		peer, err = netip.ParseAddr(ip)
+		if err != nil || *local || peer.IsUnspecified() || peer.IsMulticast() || peer.Zone() != "" {
+			return errors.New("invalid proxy settings")
+		}
+		peer = peer.Unmap()
+		transport.ClientCAs, err = loadCA("/tls/proxy-ca.crt")
+		if err != nil {
+			return err
+		}
+		transport.ClientAuth = tls.VerifyClientCertIfGiven
+	}
+	srv := &http.Server{Addr: *addr, Handler: boundary(app, peer), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 110 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, TLSConfig: transport, ErrorLog: log.New(io.Discard, "", 0)}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	done := make(chan error, 1)

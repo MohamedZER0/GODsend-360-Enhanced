@@ -55,7 +55,8 @@ async function scan({ origin, username, password, count }: NAS) {
     .toMatchObject({ status: 'completed', seen: count })
 }
 
-export const test = base.extend<{}, { nas: NAS }>({
+// Each test owns a fresh catalog and rate-limit window.
+export const test = base.extend<{ nas: NAS }>({
   nas: [
     async ({}, use) => {
       const binary = process.env.NAS_BINARY
@@ -72,14 +73,24 @@ export const test = base.extend<{}, { nas: NAS }>({
           count: seedLibrary(root),
         }
         const args = ['-library', root, '-data', join(temp, 'data')]
+        // Keep developer deployment settings out of the isolated browser fixture.
+        const env = {
+          ...process.env,
+          NAS_PROXY_IP: '',
+          NAS_ORIGIN: '',
+          NAS_CA: '',
+          NAS_XBOX_ENDPOINT: '',
+          NAS_XBOX_PASSIVE: '',
+        }
         execFileSync(binary, [...args, '-admin-init', nas.username], {
+          env,
           input: nas.password,
           timeout: 30_000,
         })
         const server = spawn(
           binary,
           [...args, '-local-http', '-listen', address, '-origin', nas.origin],
-          { stdio: ['ignore', 'ignore', 'inherit'] },
+          { env, stdio: ['ignore', 'ignore', 'inherit'] },
         )
         const closed = once(server, 'close')
         try {
@@ -105,6 +116,6 @@ export const test = base.extend<{}, { nas: NAS }>({
         rmSync(temp, { recursive: true, force: true })
       }
     },
-    { scope: 'worker', timeout: 60_000 },
+    { scope: 'test', timeout: 60_000 },
   ],
 })
