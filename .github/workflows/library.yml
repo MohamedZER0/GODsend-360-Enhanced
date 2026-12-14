@@ -1,4 +1,4 @@
-name: Offline library inventory
+name: Library inventory and NAS
 on: [push, pull_request]
 permissions:
   contents: read
@@ -41,3 +41,32 @@ jobs:
           PY
       - run: go test -count=1 ./...
       - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/godsend" .
+  nas:
+    name: Authenticated NAS and browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: src/server/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: src/nas-web/package-lock.json
+      - run: npm ci --prefix src/nas-web --no-audit --no-fund
+      - run: npm run build --prefix src/nas-web
+      - name: Test authentication, API and transport
+        run: go test -C src/server -count=1 -race ./internal/nas ./cmd/godsend-nas
+      - name: Build static Linux AMD64 NAS executable
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -C src/server -o "$RUNNER_TEMP/godsend-nas" ./cmd/godsend-nas
+      - name: Desktop and mobile with temporary synthetic packages
+        run: |
+          export NAS_BINARY="$RUNNER_TEMP/godsend-nas"
+          export CHROMIUM_PATH="$(command -v google-chrome)"
+          test -x "$CHROMIUM_PATH"
+          npm test --prefix src/nas-web

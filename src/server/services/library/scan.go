@@ -113,7 +113,7 @@ func (i Item) cachedHeader(fingerprint string) Item {
 	return i
 }
 
-func scanRoot(ctx context.Context, r *os.Root, cached map[string]Item, progress func(bool)) ([]Item, error) {
+func scanRoot(ctx context.Context, r *os.Root, cached map[string]Item, progress func(reused, visible bool)) ([]Item, error) {
 	tree := r.FS()
 	items := []Item{}
 	pairs := map[string]int{}
@@ -161,7 +161,7 @@ func scanRoot(ctx context.Context, r *os.Root, cached map[string]Item, progress 
 				items = append(items, i)
 				pairs[base] = idx
 				if progress != nil {
-					progress(false)
+					progress(false, !i.Sensitive)
 				}
 			}
 			i := &items[idx]
@@ -199,7 +199,7 @@ func scanRoot(ctx context.Context, r *os.Root, cached map[string]Item, progress 
 		pairs[p] = len(items)
 		items = append(items, i)
 		if progress != nil {
-			progress(reused)
+			progress(reused, !i.Sensitive)
 		}
 		return nil
 	})

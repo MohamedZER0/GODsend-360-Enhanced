@@ -1,0 +1,86 @@
+export type Session = {
+  authenticated: boolean
+  configured: boolean
+  username?: string
+  csrf?: string
+  expires?: string
+}
+export type Job = {
+  id: number
+  full: boolean
+  started: string
+  status: string
+  durationMs: number
+  seen: number
+  error?: string
+}
+export type Stats = {
+  packages: number
+  titles: number
+  bytes: number
+  duplicates: number
+  invalid: number
+  missing: number
+  incomplete: number
+  byKind: Record<string, number>
+}
+export type Dashboard = {
+  stats: Stats
+  lastIndexedAt?: string
+  mountConfirmation?: string
+  availability: string
+  current: Job | null
+  last: Job | null
+  version: string
+}
+export const messages: Record<string, string> = {
+  invalid_credentials: 'Check your username and password.',
+  invalid_password: 'Use a different password of at least 12 characters.',
+  rate_limited: 'Too many attempts. Wait a minute before trying again.',
+  auth_unavailable: 'Administrator access is unavailable. Check the local configuration.',
+  busy: 'Another scan is already running.',
+  unavailable: 'Library unavailable. The previous catalog was kept.',
+  mount_changed: 'Mount changed. Confirm the replacement before scanning.',
+  empty_inventory: 'No packages found. Confirm an empty library before scanning.',
+  source_changed: 'Source changed during the scan. Retry with a stable library.',
+  interrupted: 'Service stopped before completion.',
+  scan_failed: 'Scan failed. Check library access and data storage.',
+}
+let token = ''
+export function session(s: Session) {
+  token = s.csrf || ''
+}
+export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(
+    '/api/v1' + path,
+    body === undefined
+      ? {}
+      : {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token },
+          body: JSON.stringify(body),
+        },
+  )
+  if (!res.ok) {
+    const { error } = await res.json().catch(() => ({}))
+    if ((res.status === 401 && error !== 'invalid_credentials') || error === 'csrf')
+      window.dispatchEvent(new Event('expired'))
+    throw new Error(messages[error] || 'Request failed. Refresh and try again.')
+  }
+  return res.json()
+}
+export function bytes(n: number) {
+  const unit = Math.min(5, n ? Math.floor(Math.log(n) / Math.log(1024)) : 0)
+  return (
+    (n / 1024 ** unit).toLocaleString('en', { maximumFractionDigits: 2 }) +
+    ' ' +
+    ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][unit]
+  )
+}
+export const when = (s: string) =>
+  new Date(s).toLocaleString('en', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  })

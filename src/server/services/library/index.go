@@ -20,12 +20,15 @@ import (
 )
 
 var (
-	ErrUnavailable = errors.New("library unavailable or mount changed")
-	ErrEmpty       = errors.New("empty inventory requires explicit confirmation")
-	ErrBusy        = errors.New("another scan is running or committed first")
+	ErrUnavailable   = errors.New("library unavailable or mount changed")
+	ErrMountChanged  = fmt.Errorf("%w: identity changed", ErrUnavailable)
+	ErrSourceChanged = errors.New("source changed during scan")
+	ErrEmpty         = errors.New("empty inventory requires explicit confirmation")
+	ErrBusy          = errors.New("another scan is running or committed first")
 )
 
 type Options struct {
+	MountConfirmation             string // Required by Jobs for a mount override.
 	Full, AllowEmpty, AcceptMount bool
 	Progress                      func(Report)
 }
@@ -125,6 +128,9 @@ var migrations = []string{
  CREATE INDEX by_kind ON packages(missing,kind);`,
 	`CREATE TABLE scans(generation INTEGER PRIMARY KEY,report TEXT NOT NULL);
  CREATE INDEX by_validation ON packages(missing,validation);`,
+	`CREATE TABLE scan_jobs(id INTEGER PRIMARY KEY,full INTEGER NOT NULL,status TEXT NOT NULL,started_ms INTEGER NOT NULL,duration_ms INTEGER NOT NULL DEFAULT 0,seen INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '');
+ CREATE UNIQUE INDEX one_running_scan ON scan_jobs(status) WHERE status='running';
+ CREATE INDEX scan_history ON scan_jobs(status,id);`,
 }
 
 func (x *Index) migrate() error {
@@ -215,6 +221,10 @@ func (x *Index) Scan(ctx context.Context, o Options) (rep Report, err error) {
 		return rep, ErrBusy
 	}
 	defer x.scan.Unlock()
+	return x.scanLocked(ctx, o, nil)
+}
+
+func (x *Index) scanLocked(ctx context.Context, o Options, job *ScanJob) (rep Report, err error) {
 	rep.Started = time.Now()
 	defer func() { rep.Duration = time.Since(rep.Started) }()
 	before, err := os.Lstat(x.root)
@@ -239,8 +249,8 @@ func (x *Index) Scan(ctx context.Context, o Options) (rep Report, err error) {
 	}
 	mount := fileIdentity(st)
 	changed := s.mount != "" && s.mount != mount
-	if changed && !o.AcceptMount {
-		return rep, ErrUnavailable
+	if changed && (!o.AcceptMount || (job != nil && job.mount != mount)) {
+		return rep, ErrMountChanged
 	}
 	var cache map[string]Item
 	if !changed && !o.Full {
@@ -251,7 +261,10 @@ func (x *Index) Scan(ctx context.Context, o Options) (rep Report, err error) {
 			}
 		}
 	}
-	items, err := scanRoot(ctx, r, cache, func(hit bool) {
+	items, err := scanRoot(ctx, r, cache, func(hit, visible bool) {
+		if job != nil && visible {
+			job.Seen++
+		}
 		rep.Seen++
 		if hit {
 			rep.Reused++
@@ -275,19 +288,28 @@ func (x *Index) Scan(ctx context.Context, o Options) (rep Report, err error) {
 		return rep, ErrEmpty
 	}
 	rep.Generation = s.generation + 1
-	err = x.publish(ctx, s, mount, items, &rep)
+	err = x.publish(ctx, s, mount, items, &rep, job)
 	if err != nil {
 		rep.Generation = 0
 	}
 	return rep, err
 }
 
-func (x *Index) publish(ctx context.Context, s snapshot, mount string, items []Item, rep *Report) error {
+func (x *Index) publish(ctx context.Context, s snapshot, mount string, items []Item, rep *Report, job *ScanJob) error {
 	tx, err := x.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if job == nil {
+		var running bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM scan_jobs WHERE status='running')").Scan(&running); err != nil {
+			return err
+		}
+		if running {
+			return ErrBusy
+		}
+	}
 	res, err := tx.ExecContext(ctx, "UPDATE catalog SET generation=?,mount=? WHERE generation=?", rep.Generation, mount, s.generation)
 	if err != nil {
 		return err
@@ -373,6 +395,18 @@ func (x *Index) publish(ctx context.Context, s snapshot, mount string, items []I
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO scans VALUES(?,?)", rep.Generation, string(b)); err != nil {
+		return err
+	}
+	if job != nil {
+		if err := job.save(ctx, tx, "completed", ""); err != nil {
+			return err
+		}
+	}
+	current, err := os.Lstat(x.root)
+	if err != nil || !current.IsDir() || fileIdentity(current) != mount {
+		return ErrUnavailable
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return tx.Commit()

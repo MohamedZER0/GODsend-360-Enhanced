@@ -21,6 +21,9 @@ func (i *Item) inspect(root *os.Root) error {
 		return err
 	}
 	defer f.Close()
+	if err := i.checkHeader(root, f); err != nil {
+		return err
+	}
 	// Include the installer tag and its two version fields following the fixed XContent metadata.
 	b := make([]byte, min(i.Size, 0x9726))
 	if _, err := io.ReadFull(f, b); err != nil {
@@ -35,7 +38,9 @@ func (i *Item) inspect(root *os.Root) error {
 	case magic == "XEX2" || magic == "XBEH" || ext == ".xex" || ext == ".xbe":
 		i.executable(b, ext)
 	case ext == ".iso":
-		return i.discImage(f)
+		if err := i.discImage(f); err != nil {
+			return err
+		}
 	case i.LegacyCache:
 		i.Kind = "update"
 		i.flag("unsupported")
@@ -44,6 +49,23 @@ func (i *Item) inspect(root *os.Root) error {
 		i.flag("malformed")
 	default:
 		i.flag("unsupported")
+	}
+	return i.checkHeader(root, f)
+}
+
+// Reject a header that changed in place or was swapped out during a read.
+// A successful fstat alone would miss a rename over the directory entry.
+func (i Item) checkHeader(root *os.Root, f *os.File) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	entry, err := root.Lstat(i.Path)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || !os.SameFile(st, entry) || headerStamp(st) != i.HeaderStamp || headerStamp(entry) != i.HeaderStamp {
+		return ErrSourceChanged
 	}
 	return nil
 }

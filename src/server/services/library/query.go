@@ -26,6 +26,7 @@ type Filter struct {
 	Sort                                                   string // path (default), name, size, title_id, kind, validation
 	Desc, Missing                                          bool
 	Limit, Offset                                          int
+	IssuesOnly                                             bool
 }
 
 type Page struct {
@@ -33,7 +34,41 @@ type Page struct {
 	Total int
 }
 
+// Browse applies privacy constraints before counts, filtering and pagination.
+// The returned records are still internal. Never serialize an Item to clients.
+func (i *Index) Browse(ctx context.Context, f Filter) (Page, error) {
+	if f.Sort == "" {
+		f.Sort = "name"
+	}
+	if f.Sort == "path" {
+		return Page{}, errors.New("library: invalid sort key")
+	}
+	return i.query(ctx, f, visible)
+}
+
+// visible is a fixed SQL prefix. The duplicate classifier appends its issue
+// last. Remove that issue when no visible peer shares this signature, e.g.
+// when a private profile folder contains a second copy of a public package.
+const visible = `WITH eligible AS NOT MATERIALIZED (
+ SELECT * FROM main.packages
+ WHERE kind NOT IN ('save','profile') AND json_extract(body,'$.Sensitive')=0
+), candidates AS (
+ SELECT id,count(*) OVER (PARTITION BY missing,size,json_extract(body,'$.HeaderDigest'),
+ coalesce(json_array_length(body,'$.Segments'),0)) AS peers
+ FROM eligible WHERE duplicate=1
+), packages AS (
+ SELECT e.id,e.kind,e.title_id,e.format,e.name,e.size,e.missing,
+ CASE WHEN c.peers=1 THEN 'metadata-validated' ELSE e.validation END AS validation,
+ CASE WHEN c.peers=1 THEN 0 ELSE e.duplicate END AS duplicate,
+ CASE WHEN c.peers=1 THEN json_set(json_remove(e.body,'$.Issues[#-1]'),'$.Validation','metadata-validated') ELSE e.body END AS body
+ FROM eligible e LEFT JOIN candidates c ON e.id=c.id
+) `
+
 func (i *Index) Query(ctx context.Context, f Filter) (Page, error) {
+	return i.query(ctx, f, "")
+}
+
+func (i *Index) query(ctx context.Context, f Filter, prefix string) (Page, error) {
 	if f.Limit == 0 {
 		f.Limit = 50
 	}
@@ -43,7 +78,7 @@ func (i *Index) Query(ctx context.Context, f Filter) (Page, error) {
 	switch f.Sort {
 	case "":
 		f.Sort = "path"
-	case "name", "path", "size", "title_id", "kind", "validation":
+	case "id", "name", "path", "size", "title_id", "kind", "validation":
 	default:
 		return Page{}, errors.New("library: invalid sort key")
 	}
@@ -61,7 +96,17 @@ func (i *Index) Query(ctx context.Context, f Filter) (Page, error) {
 			args = append(args, value)
 		}
 	}
-	add("kind=?", strings.ToLower(f.Kind))
+	switch strings.ToLower(f.Kind) {
+	case "games":
+		where += " AND kind IN ('god','iso','xex','installed-game','xbla','xblig','xbox-title','xbox360-title','demo')"
+	case "other":
+		where += " AND kind NOT IN ('god','iso','xex','xbla','dlc','update','avatar','unknown')"
+	default:
+		add("kind=?", strings.ToLower(f.Kind))
+	}
+	if f.IssuesOnly && !f.Missing {
+		where += " AND json_array_length(body,'$.Issues')>0"
+	}
 	add("title_id=?", strings.ToUpper(f.TitleID))
 	add("json_extract(body,'$.ContentType')=?", strings.ToUpper(f.ContentType))
 	add("format=?", strings.ToUpper(f.Format))
@@ -70,7 +115,10 @@ func (i *Index) Query(ctx context.Context, f Filter) (Page, error) {
 	} else {
 		add("validation=?", f.Validation)
 	}
-	if f.Search != "" {
+	if f.Search != "" && prefix != "" {
+		where += " AND (instr(lower(name),lower(?)) OR instr(lower(title_id),lower(?)) OR instr(lower(json_extract(body,'$.Publisher')),lower(?)))"
+		args = append(args, f.Search, f.Search, f.Search)
+	} else if f.Search != "" {
 		where += " AND (instr(lower(name),lower(?)) OR instr(lower(path),lower(?)) OR instr(lower(title_id),lower(?)))"
 		args = append(args, f.Search, f.Search, f.Search)
 	}
@@ -80,10 +128,10 @@ func (i *Index) Query(ctx context.Context, f Filter) (Page, error) {
 	}
 	defer tx.Rollback()
 	var p Page
-	if err = tx.QueryRowContext(ctx, "SELECT count(*)"+where, args...).Scan(&p.Total); err != nil {
+	if err = tx.QueryRowContext(ctx, prefix+"SELECT count(*)"+where, args...).Scan(&p.Total); err != nil {
 		return Page{}, err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT body"+where+" ORDER BY "+order+",id LIMIT ? OFFSET ?", append(args, f.Limit, f.Offset)...)
+	rows, err := tx.QueryContext(ctx, prefix+"SELECT body"+where+" ORDER BY "+order+",id LIMIT ? OFFSET ?", append(args, f.Limit, f.Offset)...)
 	if err != nil {
 		return Page{}, err
 	}
@@ -112,26 +160,32 @@ func readItems(rows *sql.Rows) ([]Item, error) {
 }
 
 type Statistics struct {
-	Packages, Titles, Duplicates, Incomplete, Missing int
-	Bytes                                             int64
-	ByKind                                            map[string]int
+	Packages, Titles, Duplicates, Incomplete, Missing, Invalid int
+	Bytes                                                      int64
+	ByKind                                                     map[string]int
 }
 
 // Stats excludes missing packages from all metrics except Missing. Titles
 // counts distinct known Title IDs, including titles with only related content.
 func (i *Index) Stats(ctx context.Context) (Statistics, error) {
+	return i.stats(ctx, "")
+}
+
+func (i *Index) BrowseStats(ctx context.Context) (Statistics, error) { return i.stats(ctx, visible) }
+func (i *Index) stats(ctx context.Context, prefix string) (Statistics, error) {
 	var s Statistics
 	var counts []byte
-	err := i.db.QueryRowContext(ctx, `
+	err := i.db.QueryRowContext(ctx, prefix+`
  SELECT count(*) FILTER(WHERE missing=0),
  count(DISTINCT nullif(title_id,'')) FILTER(WHERE missing=0),
  count(*) FILTER(WHERE missing=0 AND duplicate=1),
  count(*) FILTER(WHERE missing=0 AND validation='incomplete'),
  count(*) FILTER(WHERE missing=1),
+ count(*) FILTER(WHERE missing=0 AND validation='invalid'),
  coalesce(sum(size) FILTER(WHERE missing=0),0),
  (SELECT json_group_object(kind,n) FROM
    (SELECT kind,count(*) AS n FROM packages WHERE missing=0 GROUP BY kind))
- FROM packages`).Scan(&s.Packages, &s.Titles, &s.Duplicates, &s.Incomplete, &s.Missing, &s.Bytes, &counts)
+ FROM packages`).Scan(&s.Packages, &s.Titles, &s.Duplicates, &s.Incomplete, &s.Missing, &s.Invalid, &s.Bytes, &counts)
 	if err != nil {
 		return Statistics{}, err
 	}
@@ -165,11 +219,30 @@ func baseKind(kind string) bool {
 // Game keeps each physical edition, disc and add-on distinct. A missing
 // Title ID must never group unrelated unidentified packages together.
 func (i *Index) Game(ctx context.Context, titleID string) (Game, error) {
+	return i.game(ctx, titleID, "", "path")
+}
+
+func (i *Index) BrowsePackage(ctx context.Context, packageID int64) (Item, bool, error) {
+	var data []byte
+	var missing bool
+	var item Item
+	if err := i.db.QueryRowContext(ctx, visible+"SELECT body,missing FROM packages WHERE id=?", packageID).Scan(&data, &missing); err != nil {
+		return item, false, err
+	}
+	err := json.Unmarshal(data, &item)
+	return item, missing, err
+}
+
+func (i *Index) BrowseGame(ctx context.Context, titleID string) (Game, error) {
+	return i.game(ctx, titleID, visible, "id")
+}
+
+func (i *Index) game(ctx context.Context, titleID, prefix, order string) (Game, error) {
 	titleID = strings.ToUpper(titleID)
 	if !id.MatchString(titleID) || titleID == "00000000" {
 		return Game{}, errors.New("library: invalid title ID")
 	}
-	rows, err := i.db.QueryContext(ctx, "SELECT body FROM packages WHERE missing=0 AND title_id=? ORDER BY path", titleID)
+	rows, err := i.db.QueryContext(ctx, prefix+"SELECT body FROM packages WHERE missing=0 AND title_id=? ORDER BY "+order, titleID)
 	if err != nil {
 		return Game{}, err
 	}

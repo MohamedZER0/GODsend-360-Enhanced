@@ -1,5 +1,7 @@
 # Backend HTTP API
 
+This page covers the legacy backend. The separate [authenticated NAS API](nas/README.md#http-contract) has its own routes and security requirements.
+
 The backend listens on port `8080` by default (configurable via Electron `Backend server port` or `GODSEND_PORT`). Endpoints used by the Lua script:
 
 | Method | Path | Description |

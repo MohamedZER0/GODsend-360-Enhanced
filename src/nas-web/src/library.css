@@ -1,0 +1,338 @@
+.lib {
+  container-type: inline-size;
+  min-width: 0;
+  font-size: 14px;
+}
+.lib-bar,
+.lib-pages,
+.lib-note,
+.lib-detail > header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.lib-bar {
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.lib-bar button,
+.lib-pages button {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+}
+.lib-bar :is(select, input, button) {
+  max-width: 100%;
+  min-height: 38px;
+}
+.lib-search {
+  position: relative;
+  flex: 1 1 250px;
+}
+.lib-search input {
+  width: 100%;
+  padding-left: 38px;
+}
+.lib-search svg {
+  position: absolute;
+  left: 13px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+}
+.lib-order {
+  gap: 6px;
+  margin: 17px 0;
+}
+.lib-order strong {
+  margin-right: auto;
+  font-weight: 500;
+  color: var(--muted);
+}
+.lib-order button,
+.lib-detail header button {
+  padding: 0;
+  width: 35px;
+  min-height: 35px;
+}
+.lib button[aria-pressed='true'],
+.lib button[aria-expanded='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.lib-note,
+.lib-empty,
+.lib-table,
+.lib button.lib-item,
+.lib-detail {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.lib-note,
+.lib-empty {
+  padding: 18px;
+  line-height: 1.5;
+  margin-bottom: 18px;
+}
+.lib-empty {
+  text-align: center;
+  padding: 70px 15px;
+}
+.lib-note {
+  align-items: flex-start;
+  gap: 14px;
+}
+.lib-note svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.lib-note p,
+.lib-empty p,
+.lib-detail p {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 5px 0 0;
+  line-height: 1.55;
+}
+.lib button.lib-item {
+  font-size: 13px;
+  gap: 8px 12px;
+  min-width: 0;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.45;
+  color: var(--muted);
+  height: auto;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  align-items: center;
+  justify-content: flex-start;
+}
+.lib button.lib-item:hover {
+  border-color: var(--accent);
+  background-color: var(--soft);
+}
+.lib .lib-name {
+  min-width: 0;
+  color: var(--text);
+}
+.lib .lib-name b {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+.lib .lib-name small,
+.lib-related small {
+  color: var(--muted);
+  display: block;
+  font-size: 12px;
+}
+.lib-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(218px, 100%), 1fr));
+  gap: 16px;
+}
+.lib-grid .lib-item {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 0 14px 15px;
+  align-content: flex-start;
+}
+.lib-grid .lib-name,
+.lib-grid .lib-flags {
+  width: 100%;
+}
+.lib-art {
+  aspect-ratio: 1.85;
+  width: calc(100% + 28px);
+  margin: 0 -14px 5px;
+  overflow: hidden;
+  position: relative;
+  flex-shrink: 0;
+  isolation: isolate;
+}
+.lib-art i {
+  position: absolute;
+  width: 74%;
+  aspect-ratio: 1;
+  top: 10%;
+  left: 26%;
+  border-radius: 50%;
+  background: linear-gradient(130deg, #ffffff70, transparent 50%, #0005);
+  box-shadow:
+    inset 1px 1px #fff5,
+    0 6px 28px #0002;
+}
+.lib-art i:nth-child(2) {
+  left: 7%;
+  top: 32%;
+}
+.lib-art i:nth-child(3) {
+  left: 45%;
+  top: -17%;
+}
+.lib-art.variant1 i {
+  border-radius: 7%;
+  transform: rotate(45deg);
+}
+.lib-art.variant2 i {
+  transform: skew(30deg);
+  border-radius: 20%;
+  left: 48%;
+  top: -22%;
+}
+.lib-art.variant2 i:nth-child(2) {
+  left: 27%;
+  top: 4%;
+}
+.lib-art.variant2 i:nth-child(3) {
+  left: 6%;
+  top: 30%;
+}
+.lib-art span {
+  position: absolute;
+  bottom: 11px;
+  left: 14px;
+  font-size: 11px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  background: #0008;
+  color: white;
+  padding: 4px 8px;
+  border-radius: 4px;
+}
+.lib-flags {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.lib-flags span {
+  font-size: 11px;
+  padding: 3px 6px;
+  background: #efae4317;
+  color: #edb75f;
+  border-radius: 4px;
+}
+.lib-flags span:first-letter {
+  text-transform: uppercase;
+}
+.lib-flags .lib-neutral {
+  color: var(--muted);
+  background: var(--soft);
+}
+.lib-table {
+  overflow: hidden;
+}
+.lib-table .lib-columns,
+.lib-table button.lib-item {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 2.3fr) 1fr 1fr 0.9fr 1.7fr;
+  gap: 12px;
+  padding: 14px 17px;
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+}
+.lib-table button.lib-item:last-child {
+  border-bottom: none;
+}
+.lib-table .lib-columns {
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 12px;
+}
+.lib-pages {
+  justify-content: center;
+  margin-top: 20px;
+}
+.lib-detail {
+  margin: auto;
+  padding: 0 22px 22px;
+  color: var(--text);
+  width: min(620px, 94vw);
+  max-height: 88dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.lib-detail::backdrop {
+  background: #030912af;
+  backdrop-filter: blur(4px);
+}
+.lib-detail > header {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  padding: 18px 0;
+  justify-content: space-between;
+}
+.lib-detail header h2 {
+  margin: 0;
+  font-size: 19px;
+}
+.lib-detail header button {
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.lib-detail dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+  gap: 15px;
+  padding: 18px 0;
+  border-block: 1px solid var(--line);
+}
+.lib-detail dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.lib-detail dd {
+  margin: 3px 0 0;
+}
+.lib-detail h3 {
+  font-size: 15px;
+  margin: 20px 0 9px;
+}
+.lib-detail button.lib-related {
+  display: block;
+  text-align: left;
+  white-space: normal;
+  width: 100%;
+  margin: 6px 0;
+  height: auto;
+  line-height: 1.6;
+  padding: 10px;
+}
+@container (max-width:720px) {
+  .lib-table .lib-columns {
+    display: none;
+  }
+  .lib-table button.lib-item {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .lib-table :is(.lib-name, .lib-flags) {
+    grid-column: 1/-1;
+  }
+  .lib-grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(155px, 100%), 1fr));
+    gap: 9px;
+  }
+  .lib-search {
+    flex-basis: 100%;
+  }
+  .lib-bar {
+    gap: 5px;
+  }
+  .lib-order strong {
+    font-size: 12px;
+  }
+  .lib-order select {
+    max-width: 100px;
+  }
+}

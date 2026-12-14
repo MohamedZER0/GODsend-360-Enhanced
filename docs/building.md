@@ -1,5 +1,7 @@
 # Building
 
+See [NAS setup and build instructions](nas/README.md) for the separate Linux service. The following instructions cover the legacy application.
+
 Requires **Go 1.21+** and **Node.js 18+**. No third-party tool binaries are needed - ISO conversion and archive extraction are handled by the Go backend natively. **Packaged desktop builds** place the Go backend next to the app executable as **`godsend-backend`** (`.exe` on Windows) and ship the Aurora Lua scripts under **`resources/`**; Electron starts the backend when the app launches.
 
 From the repository root:

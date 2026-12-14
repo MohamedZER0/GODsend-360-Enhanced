@@ -65,3 +65,7 @@ vendor/flaresolverr/*
 .release-run.log
 .release-*/
 scripts/__pycache__/
+
+# NAS UI browser test output
+src/nas-web/test-results/
+src/nas-web/playwright-report/
