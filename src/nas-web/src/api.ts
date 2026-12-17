@@ -17,6 +17,10 @@ export type Job = {
 export type Stats = {
   packages: number
   titles: number
+  playableTitles: number
+  relatedOnlyTitles: number
+  editions: number
+  unknownPackages: number
   bytes: number
   duplicates: number
   invalid: number
@@ -52,6 +56,11 @@ export const messages: Record<string, string> = {
   source_changed: 'Source changed during the scan. Retry with a stable library.',
   interrupted: 'Service stopped before completion.',
   scan_failed: 'Scan failed. Check library access and data storage.',
+  provider_disabled: 'Enable a metadata provider in Settings first.',
+  invalid_provider: 'Unknown metadata provider.',
+  invalid_provider_config: 'Check the provider configuration.',
+  invalid_artwork: 'Artwork must be a JPEG or PNG image within size limits.',
+  invalid_title: 'Invalid Title ID.',
 }
 let token = ''
 export function session(s: Session) {

@@ -40,6 +40,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { Library } from './Library'
+import { ProvidersPanel } from './Providers'
 import { Xbox } from './Xbox'
 import { api, bytes, session, when, messages, type Session, type Dashboard, type Job } from './api'
 import './style.css'
@@ -571,8 +572,8 @@ function Overview({ data, jobs }: { data: Dashboard; jobs: Job[] }) {
   let total = 0
   const metrics: [LucideIcon, string, string, string][] = [
     [HardDrive, 'Indexed storage', bytes(s.bytes), 'library'],
-    [Gamepad2, 'Unique titles', fmt(s.titles), 'games'],
-    [Box, 'Packages', fmt(s.packages), 'library'],
+    [Gamepad2, 'Playable titles', fmt(s.playableTitles ?? s.titles), 'games'],
+    [Box, 'Physical packages', fmt(s.packages), 'library'],
     [TriangleAlert, 'Incomplete & invalid', fmt(s.incomplete + s.invalid), 'verification'],
   ]
   const findings: [LucideIcon, string, number, string][] = [
@@ -580,6 +581,7 @@ function Overview({ data, jobs }: { data: Dashboard; jobs: Job[] }) {
     [TriangleAlert, 'Incomplete packages', s.incomplete, 'incomplete'],
     [FileX2, 'Invalid packages', s.invalid, 'invalid'],
     [FileQuestion, 'Missing packages', s.missing, 'missing'],
+    [FileQuestion, 'Unknown packages', s.unknownPackages ?? 0, 'unknown'],
   ]
   return (
     <>
@@ -658,9 +660,9 @@ function Overview({ data, jobs }: { data: Dashboard; jobs: Job[] }) {
           </header>
           {findings.map(([Icon, label, n, filter], i) => (
             <a
-              className={'finding tone' + [2, 3, 4, 1][i]}
+              className={'finding tone' + [2, 3, 4, 1, 0][i]}
               key={filter}
-              href={'#verification?' + filter}
+              href={filter === 'unknown' ? '#library?unknown' : '#verification?' + filter}
             >
               <span className="tile">
                 <Icon />
@@ -913,6 +915,7 @@ function PreferencesPanel({
           </button>
         </form>
       </section>
+      <ProvidersPanel />
       {settings && (
         <section className="panel">
           <h2>Server v{settings.version}</h2>

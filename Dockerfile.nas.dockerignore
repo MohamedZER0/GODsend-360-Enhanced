@@ -9,5 +9,6 @@
 !src/server/cmd/godsend-nas/*.go
 !src/server/cmd/godsend-nas/web/README.md
 !src/server/services/library/*.go
+!src/server/services/metadata/*.go
 !src/server/internal/**/*.go
 **/*_test.go

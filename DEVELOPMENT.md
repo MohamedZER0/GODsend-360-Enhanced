@@ -1,5 +1,32 @@
 # GODsend 360 Enhanced development guide
 
+## Phase 5A artwork, metadata and logical grouping
+
+The library presents two modes over the same physical packages: **Games**
+(one card per logical edition, grouped by authoritative Title ID plus
+edition evidence such as cleaned name and region tag) and **Packages**
+(individual records). Editions that cannot be told apart reliably stay
+separate and are flagged ambiguous; multi-disc sets report missing discs.
+Statistics distinguish playable titles, physical packages, editions and
+titles represented only by related content. Grouping is presentation only:
+nothing is merged, renamed or modified in the read-only library.
+
+Display names resolve user correction, then provider canonical title, then
+the cleaned scanned name (disc/region/format suffixes stripped); the
+original package name and provider provenance are always retained.
+Corrections live in overlay tables (schema 4) and survive rescans.
+
+Optional metadata/artwork providers (XboxUnity, RomM, Xbox CDN, local
+import, placeholder fallback) are **disabled by default** and only run on
+explicit per-title refresh or connection test. Provider traffic uses
+per-provider host allowlists, validated DNS destinations, redirect
+revalidation and credential stripping across hosts. Downloaded artwork is
+validated and re-encoded (JPEG/PNG only), cached content-addressed under
+`/data/library-index/artwork` with a configurable size limit, and served
+locally to authenticated browsers; browsers never contact providers.
+Provider secrets are stored only in the private catalog, sent only as
+headers to the configured host, and never returned by the API.
+
 ## Phase 4 deployment and comparison
 
 [Deployment](docs/nas/deployment.md) · [Registry controls](docs/nas/registry.md) · [Console contract](docs/nas/xbox.md). The dedicated image embeds the NAS client and runs a static Go process. A TLS boundary checks direct or mutually authenticated proxy access. Authenticated requests can explicitly list one operator-pinned console. The inventory lives in memory. The planner reopens selected catalog sources through rooted APIs and returns advisory results only. No transfer worker or console write route exists.
@@ -58,6 +85,7 @@ Supply a trusted, private, persistent application directory such as `/data` on a
 | 1 | `catalog` binds the singleton to an absolute root, Unix device/inode and generation. `packages` stores an integer ID, unique slash-relative path, kind, title_id, format, validation, name, logical size, duplicate and missing flags, and the complete Item JSON in body. Indexes support title and kind lookups by presence. |
 | 2 | `scans` stores the successful report JSON keyed by generation. A presence/validation index supports reports. |
 | 3 | scan_jobs records progress and terminal outcomes. A partial unique index limits running jobs. |
+| 4 | Phase 5A overlays: `title_metadata` (canonical/user titles and provider provenance), `package_metadata`, `provider_config`, `app_settings` and `artwork` cache index. Scanned package rows are never rewritten by corrections. |
 
 On opening `library-index/catalog.sqlite`, the driver applies pending SQL in order and advances `PRAGMA user_version` within one transaction. It refuses newer schemas or a different root. Add future migrations at the end of the list, preserve old fixtures and test upgrades. Back up the closed database before upgrades. Downgrades require restoring the matching backup. The index contains private paths and metadata in plaintext. On Linux the catalog requires an owner-only directory (0700) and enforces 0600 on the database, rollback journal and WAL/SHM sidecars. Keep application data and its parent under trusted control. Protect backups.
 
