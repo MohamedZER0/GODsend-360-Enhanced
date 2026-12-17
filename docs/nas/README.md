@@ -1,4 +1,4 @@
-# NAS library management · 0.4.0
+# NAS library management · 0.5.0
 
 The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no download, console write, installation or conversion routes. Phase 5A adds logical game grouping, metadata corrections and optional, disabled-by-default artwork/metadata providers; the library mount stays read-only and artwork caches under `/data`. The existing desktop application and Docker image have separate entry points.
 
