@@ -57,11 +57,13 @@ const visible = `WITH eligible AS NOT MATERIALIZED (
  coalesce(json_array_length(body,'$.Segments'),0)) AS peers
  FROM eligible WHERE duplicate=1
 ), packages AS (
- SELECT e.id,e.kind,e.title_id,e.format,e.name,e.size,e.missing,
+ SELECT e.id,e.kind,e.title_id,e.format,
+ coalesce(nullif(tm.user_title,''),nullif(tm.canonical_title,''),e.name) AS name,e.size,e.missing,
  CASE WHEN c.peers=1 THEN 'metadata-validated' ELSE e.validation END AS validation,
  CASE WHEN c.peers=1 THEN 0 ELSE e.duplicate END AS duplicate,
  CASE WHEN c.peers=1 THEN json_set(json_remove(e.body,'$.Issues[#-1]'),'$.Validation','metadata-validated') ELSE e.body END AS body
  FROM eligible e LEFT JOIN candidates c ON e.id=c.id
+ LEFT JOIN main.title_metadata tm ON tm.title_id=e.title_id
 ) `
 
 func (i *Index) Query(ctx context.Context, f Filter) (Page, error) {
@@ -161,8 +163,13 @@ func readItems(rows *sql.Rows) ([]Item, error) {
 
 type Statistics struct {
 	Packages, Titles, Duplicates, Incomplete, Missing, Invalid int
-	Bytes                                                      int64
-	ByKind                                                     map[string]int
+	// Phase 5A logical counts: playable titles have at least one base
+	// package; related-only titles have DLC/updates but no base game;
+	// editions counts logical game groups; unknown packages lack a
+	// usable Title ID. Packages remains the physical package count.
+	PlayableTitles, RelatedOnlyTitles, Editions, UnknownPackages int
+	Bytes                                                        int64
+	ByKind                                                       map[string]int
 }
 
 // Stats excludes missing packages from all metrics except Missing. Titles
@@ -189,8 +196,22 @@ func (i *Index) stats(ctx context.Context, prefix string) (Statistics, error) {
 	if err != nil {
 		return Statistics{}, err
 	}
-	err = json.Unmarshal(counts, &s.ByKind)
-	return s, err
+	if err = json.Unmarshal(counts, &s.ByKind); err != nil {
+		return Statistics{}, err
+	}
+	// Logical counts need edition evidence, so derive them from the same
+	// filtered present-package set the SQL counts above describe.
+	rows, err := i.db.QueryContext(ctx, prefix+"SELECT body FROM packages WHERE missing=0")
+	if err != nil {
+		return Statistics{}, err
+	}
+	items, err := readItems(rows)
+	if err != nil {
+		return Statistics{}, err
+	}
+	s.PlayableTitles, s.RelatedOnlyTitles, s.Editions, s.UnknownPackages =
+		logicalStats(items, groupItems(items, nil, nil))
+	return s, nil
 }
 
 type Game struct {

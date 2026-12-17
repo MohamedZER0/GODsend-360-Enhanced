@@ -1,6 +1,6 @@
 # NAS library management · 0.4.0
 
-The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no download, console write, installation or conversion routes. The existing desktop application and Docker image have separate entry points.
+The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no download, console write, installation or conversion routes. Phase 5A adds logical game grouping, metadata corrections and optional, disabled-by-default artwork/metadata providers; the library mount stays read-only and artwork caches under `/data`. The existing desktop application and Docker image have separate entry points.
 
 [Phase 4 vulnerability review](security-report.md)
 
@@ -55,6 +55,7 @@ The default listener is :8080. Use direct TLS 1.2 or newer. Forwarded headers co
 - The API filters sensitive entries before totals, grouping, duplicate evidence and pagination. It excludes local source paths, filesystem identities and fingerprints. Previews include proposed console destinations. Presentation, theme, page size and scan preferences stay in the browser. Logs show recent management actions and HTTP status only.
 - A background worker owns each scan. SQLite schema 3 records jobs and prevents competing active jobs. Successful publication commits the catalog and job result together. Failures, cancellation before commit and interrupted jobs retain the previous generation. Restart marks abandoned jobs interrupted. Cancellation can lose a race with publication.
 - The dashboard distinguishes an absent root from a changed device or inode. Existing inventory stays browsable offline. Device numbers can change after container recreation and identity cannot prove volume provenance. Inspect the mount locally before approving any replacement. Approval binds to the observed identity and expires on service restart. Empty inventory requires independent approval and can mark all present entries missing.
+- External providers are disabled by default and only contacted on explicit refresh/test. XboxUnity and Xbox CDN use fixed host allowlists over HTTPS; RomM uses the operator-configured host (LAN addresses allowed, link-local/cloud-metadata destinations always rejected). Redirects are revalidated and credentials are stripped across hosts. Artwork is validated/re-encoded, cached under `/data` with a size limit, and served locally; provider secrets never appear in responses, logs or URLs. Enabling a provider requires outbound network access from the container to that provider only.
 - Verification reports scanner findings. An external SHA-256 reference match proves only equality to that reference. Xbox signatures and internal STFS/SVOD hash chains remain unverified. No checksum submission, repair or persistent checksum results are offered here.
 
 ## HTTP contract
@@ -69,7 +70,19 @@ GET /healthz and GET /readyz are public minimal probes. Readiness returns 503 be
 | POST | /auth/revoke | End other sessions |
 | POST | /auth/password | currentPassword and newPassword require a fresh login on success |
 | GET | /dashboard | stats, availability, version, current and last jobs, lastIndexedAt and conditional mountConfirmation |
-| GET | /library/statistics | packages, distinct titles, bytes, byKind, duplicates, incomplete, invalid and missing |
+| GET | /library/statistics | packages, distinct titles, playableTitles, relatedOnlyTitles, editions, unknownPackages, bytes, byKind, duplicates, incomplete, invalid and missing |
+| GET | /library/games | Grouped logical editions (Games mode): search, sort=name\|size\|discs, desc, limit, offset |
+| POST | /library/titles/{titleId}/metadata | Set or clear the user display-name correction (overlay only) |
+| POST | /library/packages/{id}/metadata | Per-package display-name correction for unidentified packages |
+| POST | /library/titles/{titleId}/artwork/refresh | Manually refresh metadata/artwork from enabled providers (optional provider field) |
+| POST | /library/titles/{titleId}/artwork/select | Select cached artwork by artworkId |
+| POST | /library/titles/{titleId}/artwork/import | Import local JPEG/PNG artwork as base64 JSON (validated and re-encoded) |
+| POST | /library/titles/{titleId}/artwork/invalidate | Drop cached artwork for a title, optionally one kind |
+| GET | /library/artwork/{id} | Locally cached artwork bytes (authenticated) |
+| GET | /providers | Provider settings without secrets, plus artwork cache usage/limit |
+| POST | /providers/{name} | Save provider enablement/config; secret is write-only |
+| POST | /providers/{name}/test | Test an enabled provider connection |
+| POST | /providers/cache | Set artwork cache limit in MiB |
 | GET | /library | Filtered package items and total |
 | GET | /library/issues | Same page contract restricted to findings |
 | GET | /library/packages/{id} | One visible package by positive decimal catalog ID |
@@ -83,7 +96,7 @@ GET /healthz and GET /readyz are public minimal probes. Readiness returns 503 be
 
 List routes accept limit (1–500, default 50), offset (default 0), search, kind (including games and other), format, validation, contentType and titleId (eight hex digits each). Sort with `sort=name|size|kind|title_id|validation|id` and `desc=true|false`. Default results cover present packages. Request `missing=true` separately for missing rows. Send each parameter once.
 
-Package fields include id, name, publisher, kind, format, contentType, titleId, mediaId, contentId, titleHint, typeHint, disc, discs, version, baseVersion, size in bytes, modifiedAt, validation, issues, legacyCache, updateConfirmed and missing. Directory hints are provisional. Missing metadata may be empty or zero. Matches pair baseId and updateId with compatibility and reason. Unknown evidence stays unknown. No result authorizes installation.
+Package fields include id, name (effective display name), originalName, canonicalTitle, userTitle, metadataProvider, coverArtworkId, publisher, kind, format, contentType, titleId, mediaId, contentId, titleHint, typeHint, disc, discs, version, baseVersion, size in bytes, modifiedAt, validation, issues, legacyCache, updateConfirmed and missing. Directory hints are provisional. Missing metadata may be empty or zero. Matches pair baseId and updateId with compatibility and reason. Unknown evidence stays unknown. No result authorizes installation.
 
 Poll the job returned by POST with `{"full":false}` for incremental scans or `{"full":true}` for a full read. Jobs expose id, full, status, started, durationMs, seen and an optional error code. Status progresses from running to completed, failed, interrupted or canceled. For a verified replacement send acceptMount true with the latest dashboard mountConfirmation. Only send allowEmpty true after separately verifying an intentionally empty library.
 

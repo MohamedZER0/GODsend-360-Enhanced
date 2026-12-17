@@ -11,6 +11,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Phase 5A for the Enhanced NAS: logical game grouping with Games/Packages presentation modes, edition separation with ambiguity and incomplete-disc warnings, playable/related-only title statistics, display-name corrections with provider provenance (schema 4 overlay), and optional disabled-by-default XboxUnity, RomM and Xbox CDN metadata/artwork providers with a validated local artwork cache under `/data`, per-title artwork selection/import/refresh and provider settings. The library remains read-only and no provider is contacted without explicit operator action.
+
 - Added Enhanced NAS 0.4.0 with a dedicated non-root image, TrueNAS Compose example, protected registry workflow, mutual TLS proxy mode, read-only Xbox inventory and dry-run previews. Updated the shared Go toolchain and dependencies.
 - Added the independent NAS 0.3.0 server, local administrator authentication, responsive browser, persistent scan jobs and synthetic browser tests.
 - Added optional SQLite indexing, incremental scans, bounded metadata readers, game and update queries, and explicit digest verification to support offline library review.

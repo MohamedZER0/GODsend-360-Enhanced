@@ -43,6 +43,7 @@ type Report struct {
 type Index struct {
 	db   *sql.DB
 	root string
+	dir  string // private library-index directory under /data
 	scan sync.Mutex
 }
 
@@ -112,7 +113,7 @@ func Open(dataDir, root string) (*Index, error) {
 	}
 	// Transactions are short. The filesystem walk never holds the connection.
 	db.SetMaxOpenConns(1)
-	idx := &Index{db: db, root: root}
+	idx := &Index{db: db, root: root, dir: dir}
 	if err := idx.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -131,6 +132,16 @@ var migrations = []string{
 	`CREATE TABLE scan_jobs(id INTEGER PRIMARY KEY,full INTEGER NOT NULL,status TEXT NOT NULL,started_ms INTEGER NOT NULL,duration_ms INTEGER NOT NULL DEFAULT 0,seen INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '');
  CREATE UNIQUE INDEX one_running_scan ON scan_jobs(status) WHERE status='running';
  CREATE INDEX scan_history ON scan_jobs(status,id);`,
+	// Phase 5A: metadata/artwork overlays. Scanned package rows are never
+	// rewritten by corrections; these tables sit above the catalog and
+	// survive rescans, moves and missing/restore cycles.
+	`CREATE TABLE title_metadata(title_id TEXT PRIMARY KEY,canonical_title TEXT NOT NULL DEFAULT '',user_title TEXT NOT NULL DEFAULT '',description TEXT NOT NULL DEFAULT '',publisher TEXT NOT NULL DEFAULT '',developer TEXT NOT NULL DEFAULT '',release_date TEXT NOT NULL DEFAULT '',region TEXT NOT NULL DEFAULT '',edition TEXT NOT NULL DEFAULT '',provider TEXT NOT NULL DEFAULT '',provider_ref TEXT NOT NULL DEFAULT '',updated_ms INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE package_metadata(package_id INTEGER PRIMARY KEY,user_title TEXT NOT NULL DEFAULT '',updated_ms INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE provider_config(name TEXT PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 0,base_url TEXT NOT NULL DEFAULT '',username TEXT NOT NULL DEFAULT '',secret TEXT NOT NULL DEFAULT '',updated_ms INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE app_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+ CREATE TABLE artwork(id INTEGER PRIMARY KEY,title_id TEXT NOT NULL,kind TEXT NOT NULL,provider TEXT NOT NULL DEFAULT '',provider_ref TEXT NOT NULL DEFAULT '',content_type TEXT NOT NULL,size INTEGER NOT NULL,sha256 TEXT NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,file_name TEXT NOT NULL,selected INTEGER NOT NULL DEFAULT 0,created_ms INTEGER NOT NULL,fetched_ms INTEGER NOT NULL,UNIQUE(title_id,kind,sha256));
+ CREATE INDEX artwork_title ON artwork(title_id,kind,selected);
+ CREATE INDEX artwork_age ON artwork(created_ms);`,
 }
 
 func (x *Index) migrate() error {

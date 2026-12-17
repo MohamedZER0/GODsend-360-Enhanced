@@ -53,6 +53,10 @@ for (const mobile of [false, true]) {
       if (mobile) await page.getByRole('button', { name: 'Open navigation' }).click()
       await page.getByRole('link', { name: 'Local Library' }).click()
       const search = page.getByLabel('Search library')
+      await expect(page.getByRole('button', { name: 'Games', exact: true })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      )
       await expect(page.getByText('Aether Junction', { exact: true }).first()).toBeVisible()
       if (!mobile) await capture(page, 'library.png')
       await search.fill('Verdant Circuit')
@@ -64,6 +68,7 @@ for (const mobile of [false, true]) {
       await expect(dialog.getByText('compatible', { exact: true })).toBeVisible()
       if (!mobile) await capture(page, 'details.png')
       await dialog.getByRole('button', { name: 'Close details' }).click()
+      await page.getByRole('button', { name: 'Packages', exact: true }).click()
       await search.fill('Zircon')
       await expect(page.getByText(hostileTitle, { exact: true })).toBeVisible()
       await expect(page.locator('img[src="x"]')).toHaveCount(0)
@@ -96,6 +101,10 @@ test('administrator runs a full scan, reviews issues, changes presentation and s
   await page.getByRole('link', { name: 'Logs', exact: true }).click()
   await expect(page.getByText('Start scan').first()).toBeVisible()
   await page.getByRole('link', { name: 'Settings' }).click()
+  await expect(page.getByRole('heading', { name: 'Metadata & artwork providers' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'XboxUnity' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'RomM' })).toBeVisible()
+  await expect(page.getByLabel('Enabled').first()).not.toBeChecked()
   await page.getByLabel('Default library view').selectOption('table')
   await page.getByLabel('Packages per page').selectOption('12')
   await page.getByLabel('Appearance').selectOption('light')
