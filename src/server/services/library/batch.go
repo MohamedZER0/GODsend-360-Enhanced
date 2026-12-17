@@ -96,6 +96,11 @@ var batchErrorKinds = map[string]bool{
 	"timeout": true, "rate_limited": true, "no_metadata": true,
 	"no_artwork": true, "invalid_artwork": true,
 	"auth_failed": true, "unsupported_media": true,
+	// Title-update kinds (Phase 5B), same sanitized-error contract.
+	"invalid_package": true, "content_id_mismatch": true,
+	"hash_mismatch": true, "size_mismatch": true,
+	"insufficient_space": true, "downloads_unavailable": true,
+	"incompatible_update": true, "unsafe_path": true, "file_missing": true,
 }
 
 func batchErrorKind(err error) string {

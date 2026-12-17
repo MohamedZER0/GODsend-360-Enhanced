@@ -151,11 +151,32 @@ func (i *Item) packageMetadata(b []byte) {
 				i.flag("malformed")
 				return
 			}
-			// Installer versions describe the update. Do not substitute the common
-			// execution fields when these versions are unavailable.
-			i.BaseVersion = be.Uint32(b[0x971e:])
-			i.Version = be.Uint32(b[0x9722:])
-			i.UpdateConfirmed = true
+			// Real update packages (live-verified 2026-12-17) store
+			// zero at 0x971E and a packed word at 0x9722:
+			// (TU number << 8) | base version, e.g. 0x1202 is TU18
+			// for base version 2. The execution Version at 0x358 and
+			// BaseVersion at 0x35C both carry that base version.
+			// Older synthetic/legacy packages instead store plain
+			// base and update versions in the two words; keep that
+			// as a fallback only when the first word is nonzero.
+			first := be.Uint32(b[0x971e:])
+			word := be.Uint32(b[0x9722:])
+			switch {
+			case first == 0 && word>>16 == 0 && word>>8 != 0 &&
+				(uint32(byte(word)) == i.Version && i.Version < 256 ||
+					uint32(byte(word)) == i.BaseVersion && i.BaseVersion < 256):
+				i.TUNumber = word >> 8
+				i.BaseVersion = word & 0xff
+				i.UpdateConfirmed = true
+			case first != 0:
+				i.BaseVersion = first
+				i.Version = word
+				i.TUNumber = word
+				i.UpdateConfirmed = true
+			}
+			// A zero first word whose packed low byte does not match
+			// the execution base/version is not evidence we can
+			// decode: leave the update unconfirmed (unknown).
 		}
 	}
 

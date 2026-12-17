@@ -17,6 +17,22 @@ func TestMetadataAuthorityAndHints(t *testing.T) {
 	be.PutUint32(h[0x9722:], 100)
 	copy(h[0x1611:], []byte{0, 'A', 0, 'B'})
 	putFixture(t, root, "Cache/TU_A1", h)
+	// Realistic TUPD encoding (live-verified): zero first word, packed
+	// (TU<<8)|base second word, execution version = base version.
+	real := syntheticHeader(0xb0000, 0)
+	be.PutUint32(real[0x358:], 2)
+	be.PutUint32(real[0x35c:], 2)
+	copy(real[0x971a:], "TUPD")
+	be.PutUint32(real[0x9722:], 0x1202) // TU18, base 2
+	putFixture(t, root, "Cache/TU_real", real)
+	// Packed word whose low byte disagrees with the execution base
+	// version is not decodable evidence.
+	bad := syntheticHeader(0xb0000, 0)
+	be.PutUint32(bad[0x358:], 2)
+	be.PutUint32(bad[0x35c:], 2)
+	copy(bad[0x971a:], "TUPD")
+	be.PutUint32(bad[0x9722:], 0x1203)
+	putFixture(t, root, "Cache/TU_badpack", bad)
 	putFixture(t, root, "Cache/TU_opaque", []byte("opaque"))
 	putFixture(t, root, "truncated", h[:0x1700])
 	unknown := syntheticHeader(2, 1)
@@ -26,8 +42,14 @@ func TestMetadataAuthorityAndHints(t *testing.T) {
 	putFixture(t, root, "demo", syntheticHeader(0x80000, 1))
 	items := inventory(t, root)
 	tu := items["Cache/TU_A1"]
-	if tu.Format != "STFS" || !tu.UpdateConfirmed || !tu.LegacyCache || tu.BaseVersion != 99 || tu.Version != 100 || tu.Publisher != "AB" || tu.ContentID != "3132333435363738393031323334353637383930" || tu.ModifiedNS == 0 {
+	if tu.Format != "STFS" || !tu.UpdateConfirmed || !tu.LegacyCache || tu.BaseVersion != 99 || tu.Version != 100 || tu.TUNumber != 100 || tu.Publisher != "AB" || tu.ContentID != "3132333435363738393031323334353637383930" || tu.ModifiedNS == 0 {
 		t.Fatalf("bad metadata: %+v", tu)
+	}
+	if i := items["Cache/TU_real"]; !i.UpdateConfirmed || i.TUNumber != 18 || i.BaseVersion != 2 || i.Version != 2 {
+		t.Fatalf("realistic TUPD: %+v", i)
+	}
+	if i := items["Cache/TU_badpack"]; i.UpdateConfirmed || i.TUNumber != 0 {
+		t.Fatalf("mismatched packed TUPD confirmed: %+v", i)
 	}
 	if i := items["Cache/TU_opaque"]; !i.LegacyCache || i.UpdateConfirmed || i.Validation != "unsupported" {
 		t.Fatalf("guessed update: %+v", i)

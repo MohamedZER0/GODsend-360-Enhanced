@@ -24,6 +24,10 @@ services:
         target: /data
         bind: {create_host_path: false}
       - type: bind
+        source: "${NAS_DOWNLOADS:?Provide a writable downloads staging directory}"
+        target: /downloads
+        bind: {create_host_path: false}
+      - type: bind
         source: "${NAS_TLS:?Provide a certificate directory}"
         target: /tls
         read_only: true

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { api, bytes } from './api'
 import { ArtworkJobsPanel } from './ArtworkJobs'
+import { TitleUpdateDetailSection } from './TitleUpdates'
 import './library.css'
 
 type Layout = 'grid' | 'table'
@@ -551,6 +552,7 @@ function Detail({ item, close, revision }: { item: Package; close: () => void; r
               ))}
             </section>
           )}
+          <TitleUpdateDetailSection titleId={item.titleId} />
           {data.editions?.length ? (
             <section>
               <h3>Editions and discs ({data.editions.length})</h3>

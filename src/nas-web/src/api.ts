@@ -49,14 +49,22 @@ export const messages: Record<string, string> = {
   invalid_password: 'Use a different password of at least 12 characters.',
   rate_limited: 'Too many attempts. Wait a minute before trying again.',
   auth_unavailable: 'Administrator access is unavailable. Check the local configuration.',
-  busy: 'Another job is already running. Wait for it to finish or pause it first.',
+  busy: 'Another job is already running. Wait for it to finish, pause it, or cancel it first.',
+  downloads_unavailable:
+    'The downloads area is unavailable. Configure the downloads mount before staging downloads or local imports.',
+  insufficient_space: 'Not enough free space in the downloads area for this download.',
+  incompatible_update:
+    'That title update is incompatible with your edition and cannot be downloaded.',
+  confirmation_required: 'Confirm the download before it can start.',
+  invalid_request: 'The request was rejected. Check the selection and try again.',
   unavailable: 'Library unavailable. The previous catalog was kept.',
   mount_changed: 'Mount changed. Confirm the replacement before scanning.',
   empty_inventory: 'No packages found. Confirm an empty library before scanning.',
   source_changed: 'Source changed during the scan. Retry with a stable library.',
   interrupted: 'Service stopped before completion.',
   scan_failed: 'Scan failed. Check library access and data storage.',
-  provider_disabled: 'Enable a metadata provider in Settings first.',
+  provider_disabled:
+    'That provider is disabled. Enable it in Settings (providers are opt-in) before running this.',
   invalid_provider: 'Unknown metadata provider.',
   invalid_provider_config: 'Check the provider configuration.',
   invalid_artwork: 'Artwork must be a JPEG or PNG image within size limits.',
@@ -66,12 +74,12 @@ export const messages: Record<string, string> = {
   provider_unavailable:
     'A metadata provider is unavailable (it may be discontinued or unreachable). Other enabled providers still run.',
   malformed_response: 'A metadata provider returned a malformed response.',
-  not_found: 'Not found at any enabled provider.',
+  not_found: 'Not found. It may not exist, or no enabled provider has it.',
   artwork_job_busy: 'Another artwork job is already running.',
   job_busy: 'Another artwork job is already running.',
   invalid_job_mode: 'Unknown artwork job mode.',
   invalid_transition: 'That job action is not available in its current state.',
-  title_not_found: 'A selected title is not in the catalog.',
+  title_not_found: 'That title is not in the catalog. Run a library scan and try again.',
 }
 let token = ''
 export function session(s: Session) {

@@ -1,15 +1,20 @@
 package metadata
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -135,8 +140,21 @@ func (f *Fetcher) resolve(ctx context.Context, host string) ([]netip.Addr, error
 	return addrs, nil
 }
 
+// FetchResult describes a streamed response. Filename is the raw
+// Content-Disposition filename when present (callers must sanitize it
+// before using it as a path); SourceHost is the final host after
+// redirects. SHA256 is the hex digest of the body as streamed.
+type FetchResult struct {
+	ContentType string
+	Filename    string
+	SourceHost  string
+	Bytes       int64
+	SHA256      string
+}
+
 // Fetch GETs rawURL with the given headers, returning at most maxBytes.
-// Errors never contain the URL query, headers or credentials.
+// Errors never contain the URL query, headers or credentials. Timeout
+// bounds the whole request.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string, headers http.Header, maxBytes int64) ([]byte, string, error) {
 	timeout := f.Timeout
 	if timeout <= 0 {
@@ -144,41 +162,151 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string, headers http.Header,
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	body, result, err := f.fetch(ctx, rawURL, headers, maxBytes, nil, nil, timeout)
+	return body, result.ContentType, err
+}
+
+// FetchTo streams rawURL to w, hashing while copying and enforcing
+// maxBytes during the copy (a partial body may already be written when
+// an error returns; callers discard it). Timeout bounds the wait for
+// response headers and any idle gap between body chunks, not the total
+// transfer, so large downloads on slow links still complete; a stalled
+// body is aborted. Progress, when set, is called after each chunk with
+// bytes so far and the declared total (0 when undeclared).
+func (f *Fetcher) FetchTo(ctx context.Context, rawURL string, headers http.Header, maxBytes int64, w io.Writer, progress func(done, total int64)) (FetchResult, error) {
+	timeout := f.Timeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	_, result, err := f.fetch(ctx, rawURL, headers, maxBytes, w, progress, timeout)
+	return result, err
+}
+
+func (f *Fetcher) fetch(ctx context.Context, rawURL string, headers http.Header, maxBytes int64, w io.Writer, progress func(done, total int64), timeout time.Duration) ([]byte, FetchResult, error) {
+	stream := w != nil
+	var buf bytes.Buffer
+	if !stream {
+		w = &buf
+	}
 	current := rawURL
 	for hop := 0; hop <= 3; hop++ {
 		u, err := url.Parse(current)
 		if err != nil {
-			return nil, "", ErrUntrusted
+			return nil, FetchResult{}, ErrUntrusted
 		}
 		if err := f.validateURL(u); err != nil {
-			return nil, "", err
+			return nil, FetchResult{}, err
 		}
-		body, contentType, location, err := f.fetchOnce(ctx, u, headers, maxBytes)
+		resp, location, err := f.doOnce(ctx, u, headers, timeout)
 		if err != nil {
-			return nil, "", err
+			return nil, FetchResult{}, err
 		}
-		if location == "" {
-			return body, contentType, nil
+		if location != "" {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			next, err := u.Parse(location)
+			if err != nil {
+				return nil, FetchResult{}, ErrUntrusted
+			}
+			if !strings.EqualFold(next.Hostname(), u.Hostname()) {
+				// Never forward credentials to a different host.
+				headers = headers.Clone()
+				headers.Del("Authorization")
+				headers.Del("Cookie")
+			}
+			current = next.String()
+			continue
 		}
-		next, err := u.Parse(location)
+		result := FetchResult{
+			ContentType: resp.Header.Get("Content-Type"),
+			Filename:    dispositionFilename(resp.Header.Get("Content-Disposition")),
+			SourceHost:  u.Hostname(),
+		}
+		err = copyBody(ctx, resp, u.Hostname(), maxBytes, w, progress, timeout, stream, &result)
+		resp.Body.Close()
 		if err != nil {
-			return nil, "", ErrUntrusted
+			return nil, FetchResult{}, err
 		}
-		if !strings.EqualFold(next.Hostname(), u.Hostname()) {
-			// Never forward credentials to a different host.
-			headers = headers.Clone()
-			headers.Del("Authorization")
-			headers.Del("Cookie")
+		if stream {
+			return nil, result, nil
 		}
-		current = next.String()
+		return buf.Bytes(), result, nil
 	}
-	return nil, "", ErrUntrusted // too many redirects
+	return nil, FetchResult{}, ErrUntrusted // too many redirects
 }
 
-func (f *Fetcher) fetchOnce(ctx context.Context, u *url.URL, headers http.Header, maxBytes int64) ([]byte, string, string, error) {
+func dispositionFilename(header string) string {
+	if header == "" {
+		return ""
+	}
+	_, params, err := mime.ParseMediaType(header)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(params["filename"])
+}
+
+// copyBody streams resp.Body to w with hashing, size enforcement and
+// (for FetchTo) an idle-gap watchdog. Parent-context cancellation is
+// returned as-is so callers can tell pause/cancel from provider failure.
+func copyBody(ctx context.Context, resp *http.Response, host string, maxBytes int64, w io.Writer, progress func(done, total int64), idle time.Duration, stream bool, result *FetchResult) error {
+	body := resp.Body
+	var timer *time.Timer
+	var stalled atomic.Bool
+	if stream {
+		// Closing the body aborts a stalled read; parent-context
+		// cancellation is still observed through ctx below.
+		timer = time.AfterFunc(idle, func() {
+			stalled.Store(true)
+			body.Close()
+		})
+		defer timer.Stop()
+	}
+	hash := sha256.New()
+	total := resp.ContentLength
+	if total < 0 {
+		total = 0
+	}
+	chunk := make([]byte, 64<<10)
+	for {
+		n, readErr := body.Read(chunk)
+		if n > 0 {
+			if timer != nil {
+				timer.Reset(idle)
+			}
+			result.Bytes += int64(n)
+			if result.Bytes > maxBytes {
+				return &ProviderError{Kind: KindMalformed, Detail: "response from " + host + " exceeds size limit"}
+			}
+			hash.Write(chunk[:n])
+			if _, err := w.Write(chunk[:n]); err != nil {
+				return err
+			}
+			if progress != nil {
+				progress(result.Bytes, total)
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if stalled.Load() {
+				return &ProviderError{Kind: KindUnavailable, Detail: "download from " + host + " stalled"}
+			}
+			return &ProviderError{Kind: KindUnavailable, Detail: "reading response from " + host + " failed"}
+		}
+	}
+	result.SHA256 = fmt.Sprintf("%x", hash.Sum(nil))
+	return nil
+}
+
+func (f *Fetcher) doOnce(ctx context.Context, u *url.URL, headers http.Header, timeout time.Duration) (*http.Response, string, error) {
 	addrs, err := f.resolve(ctx, u.Hostname())
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", err
 	}
 	port := u.Port()
 	if port == "" {
@@ -193,10 +321,11 @@ func (f *Fetcher) fetchOnce(ctx context.Context, u *url.URL, headers http.Header
 		d := &net.Dialer{Timeout: 10 * time.Second}
 		dial = d.DialContext
 	}
+	headerTimeout := max(15*time.Second, timeout)
 	transport := &http.Transport{
 		Proxy:                 nil, // provider traffic never uses ambient proxies
 		DisableKeepAlives:     true,
-		ResponseHeaderTimeout: 15 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, ServerName: u.Hostname()},
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			var lastErr error
@@ -219,7 +348,7 @@ func (f *Fetcher) fetchOnce(ctx context.Context, u *url.URL, headers http.Header
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, "", "", ErrUntrusted
+		return nil, "", ErrUntrusted
 	}
 	// Plain-HTTP legacy hosts never receive credentials, even if a
 	// caller mistakenly attached them.
@@ -236,28 +365,25 @@ func (f *Fetcher) fetchOnce(ctx context.Context, u *url.URL, headers http.Header
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", "", &ProviderError{Kind: KindUnavailable, Detail: "request to " + u.Hostname() + " failed"}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, "", ctxErr
+		}
+		return nil, "", &ProviderError{Kind: KindUnavailable, Detail: "request to " + u.Hostname() + " failed"}
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		location := resp.Header.Get("Location")
 		if location == "" {
-			return nil, "", "", ErrUpstream
+			resp.Body.Close()
+			return nil, "", ErrUpstream
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return nil, "", location, nil
+		return resp, location, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", "", statusError(u.Hostname(), resp)
+		err := statusError(u.Hostname(), resp)
+		resp.Body.Close()
+		return nil, "", err
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, "", "", &ProviderError{Kind: KindUnavailable, Detail: "reading response from " + u.Hostname() + " failed"}
-	}
-	if int64(len(body)) > maxBytes {
-		return nil, "", "", &ProviderError{Kind: KindMalformed, Detail: "response from " + u.Hostname() + " exceeds size limit"}
-	}
-	return body, resp.Header.Get("Content-Type"), "", nil
+	return resp, "", nil
 }
 
 // statusError maps an HTTP status to a typed provider error:

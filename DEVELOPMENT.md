@@ -1,5 +1,73 @@
 # GODsend 360 Enhanced development guide
 
+## Phase 5B Title Update Manager (backend, version 0.6.0 preview)
+
+The Title Update Manager discovers updates for catalog titles, stages
+explicitly requested downloads under a separate writable `/downloads`
+area (`-downloads` flag, `NAS_DOWNLOADS_DIR` environment override,
+`NAS_DOWNLOADS` bind mount in `compose.nas.yml`) and validates package
+headers. It never installs or activates an update, never writes to the
+read-only library or a console, and never modifies packages, signatures
+or licensing. When `/downloads` is absent or unwritable, downloads and
+local imports are disabled with a clear status while checks, metadata
+and the library keep working.
+
+Verified provider evidence (live, read-only, 2026-12-17; sanitized
+fixtures in tests):
+
+- **XboxUnity** `TitleUpdateInfo.php?titleid=<TITLEID>` returns JSON with
+  string leaves: `Version` is the TU number, `BaseVersion` is 8-hex,
+  `Size` is KiB exactly, and `hash` is the package ContentID (header
+  SHA1 at 0x32C), not a whole-file hash. Type 2 with empty updates means
+  no updates, not an error. Requests take about 11 s, so check jobs are
+  sequential (concurrency 1), timeouts are at least 45 s and results are
+  cached in SQLite, with failure backoff so a failing endpoint is not hammered per title. Downloads use `TitleUpdate.php?tuid=<id>`, preserve
+  the `tu<base>_00000000` Content-Disposition filename after path
+  sanitization, and have no Range support, so pausing cancels the
+  in-flight item, removes its `.part` file and restarts it on resume.
+- **Internet Archive** is limited to an operator allowlist of item
+  identifiers. Metadata comes from `archive.org/metadata/<id>`; unknown
+  ids return `{}`. Restricted items (`access-restricted-item`) and
+  private files are skipped entirely, no credentials are ever sent, and
+  downloads redirect only within `archive.org`/`*.archive.org`. Only
+  TU-like files whose path or filename encodes the Title ID are listed
+  for a game; Media ID and TU number are confirmed by header validation
+  after download, so compatibility is usually unknown beforehand.
+- An official-source provider is interface-only and deferred: none was
+  verified live.
+
+Enablement is opt-in and off by default: XboxUnity title updates require
+both the XboxUnity metadata provider and the separate title-update
+opt-in; Internet Archive requires its own opt-in plus a non-empty
+allowlist. Settings persist in `app_settings`; there are no TU secrets.
+
+Real TU packages carry content type `000B0000`, ContentID at 0x32C,
+Media ID at 0x354, execution/base version at 0x358/0x35C, Title ID at
+0x360 and a `TUPD` tag at 0x971A whose second word packs
+`(TU number << 8) | base version` with a zero first word. The scanner
+now decodes that packed form into `Item.TUNumber` (the legacy plain-word
+form remains a fallback when the first word is nonzero), and
+compatibility requires a confirmed TU with positive TU number plus
+title, media and base-version match; the TU number need not exceed the
+base version. `00005000` is not a TU type.
+
+Schema 6 adds `title_update_checks`, `title_updates`,
+`title_update_jobs` and `title_update_job_items` (one active job,
+restart reconciliation, pause/resume/cancel/retry-failed). Compatibility
+is computed on read against catalog bases, never stored. Downloads are
+explicit update IDs only: compatible updates may download, unknown
+compatibility needs an explicit per-request override, incompatible
+updates never download, and batches over one need confirmation.
+Streaming enforces a 2 GiB cap and declared sizes, hashes while
+copying, checks free space (size plus 64 MiB margin when known),
+validates the header against candidate evidence, detects duplicates by
+ContentID/SHA-256, and atomically renames `.part` files into
+`/downloads/title-updates/<TITLEID>/` with symlink/traversal rejection.
+Local imports come from operator-placed files in `/downloads/imports`
+(basename only, header-validated, provenance `local-import`). A verify
+action rehashes staged files. Local TU detection reuses catalog
+`kind=update` packages read-only.
+
 ## Phase 5A.1 provider fixes and batch artwork retrieval
 
 Real-world TrueNAS testing of 5A found three provider failures, diagnosed
@@ -141,6 +209,7 @@ Supply a trusted, private, persistent application directory such as `/data` on a
 | 1 | `catalog` binds the singleton to an absolute root, Unix device/inode and generation. `packages` stores an integer ID, unique slash-relative path, kind, title_id, format, validation, name, logical size, duplicate and missing flags, and the complete Item JSON in body. Indexes support title and kind lookups by presence. |
 | 2 | `scans` stores the successful report JSON keyed by generation. A presence/validation index supports reports. |
 | 3 | scan_jobs records progress and terminal outcomes. A partial unique index limits running jobs. |
+| 6 | Phase 5B title updates: `title_update_checks`, `title_updates`, `title_update_jobs` and `title_update_job_items` with a partial unique index allowing one active job. Provider refs are opaque IDs; compatibility is computed on read. |
 | 5 | Phase 5A.1 batch jobs: `metadata_jobs` and `metadata_job_items` with a partial unique index allowing one active job. Settings reuse `app_settings`. |
 | 4 | Phase 5A overlays: `title_metadata` (canonical/user titles and provider provenance), `package_metadata`, `provider_config`, `app_settings` and `artwork` cache index. Scanned package rows are never rewritten by corrections. |
 
@@ -158,7 +227,7 @@ On opening `library-index/catalog.sqlite`, the driver applies pending SQL in ord
 
 Use `library.Open(dataDir, root)`, defer Close, and call Scan with a context and Options. LastScan returns the last committed report. The read-only Catalog interface exposes Query, Game and Stats. The NAS API uses separate filtered projections. Query defaults to 50 results, caps pages at 500, supports offset, descending order and sorting by path, name, size, title_id, kind or validation. Search matches literal substrings in name, path and title ID with ASCII case folding. Combine kind, hex content type, title ID, format and validation filters. Use Missing for missing rows only. Filter validation by `duplicate-candidate` or `incomplete` to investigate findings. Stats includes active counts, byte totals, kinds and missing counts.
 
-Game uses authoritative Title IDs and preserves each path, edition, disc and Media ID as a separate record. Unknown IDs remain searchable outside groups. Related content is association only. Legacy Cache/TU filenames are hints. A complete TUPD prefix identifies update metadata. Potential compatibility requires trusted metadata, matching title and media, matching base version and a newer update. Known mismatches can be incompatible. Missing evidence, conflicts or unconfirmed installers yield unknown. Distinct versions are reported without activation or automatic selection. Large groups above 100,000 pair comparisons require paginated inspection.
+Game uses authoritative Title IDs and preserves each path, edition, disc and Media ID as a separate record. Unknown IDs remain searchable outside groups. Related content is association only. Legacy Cache/TU filenames are hints. A complete TUPD prefix identifies update metadata. Potential compatibility requires trusted metadata, a confirmed TUPD tag with a positive TU number, matching title and media, and matching base version; the TU number need not exceed the base version. Known mismatches can be incompatible. Missing evidence, conflicts or unconfirmed installers yield unknown. Distinct versions are reported without activation or automatic selection. Large groups above 100,000 pair comparisons require paginated inspection.
 
 ### Evidence and trust limits
 

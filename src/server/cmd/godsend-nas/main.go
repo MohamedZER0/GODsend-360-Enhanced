@@ -45,6 +45,7 @@ func run() error {
 	origin := flag.String("origin", os.Getenv("NAS_ORIGIN"), "exact browser origin including scheme and non-default port")
 	root := flag.String("library", "/library", "read-only source")
 	data := flag.String("data", "/data", "private persistent data")
+	downloads := flag.String("downloads", downloadsDefault(), "writable title-update staging area (absent disables downloads/imports)")
 	cert := flag.String("cert", "", "TLS certificate chain")
 	key := flag.String("key", "", "TLS private key")
 	local := flag.Bool("local-http", false, "allow HTTP only on a literal loopback address")
@@ -106,7 +107,7 @@ func run() error {
 	if err != nil {
 		return errors.New("invalid console configuration")
 	}
-	app, err := nas.New(idx, auth, *origin, assets, console)
+	app, err := nas.NewWithOptions(idx, auth, *origin, assets, nas.Options{Console: console, DownloadsDir: *downloads})
 	if err != nil {
 		return errors.New("cannot start NAS application: check origin, catalog and embedded UI build")
 	}
@@ -162,4 +163,12 @@ func validTransport(addr, origin, cert, key string, local bool) bool {
 	}
 	host, port, err := net.SplitHostPort(addr)
 	return err == nil && net.ParseIP(host).IsLoopback() && u.Scheme == "http" && u.Host == net.JoinHostPort(host, port) && cert == "" && key == ""
+}
+
+// downloadsDefault honors NAS_DOWNLOADS_DIR, else the container mount.
+func downloadsDefault() string {
+	if dir := os.Getenv("NAS_DOWNLOADS_DIR"); dir != "" {
+		return dir
+	}
+	return "/downloads"
 }

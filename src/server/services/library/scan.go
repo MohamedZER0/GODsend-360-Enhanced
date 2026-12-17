@@ -22,9 +22,14 @@ type Item struct {
 	TitleHint, TypeHint                             string
 	Disc, Discs                                     uint8
 	Version, BaseVersion                            uint32
-	Size, ModifiedNS                                int64
-	Sensitive, LegacyCache, UpdateConfirmed         bool
-	Issues, Segments                                []string
+	// TUNumber is the title-update number decoded from the TUPD
+	// installer tag (kind=update only, 0 when unknown/unconfirmed).
+	// It is distinct from Version, which carries the execution
+	// (base) version for real update packages.
+	TUNumber                                uint32
+	Size, ModifiedNS                        int64
+	Sensitive, LegacyCache, UpdateConfirmed bool
+	Issues, Segments                        []string
 
 	// Internal index data for incremental scans and structural checks.
 	Identity, Fingerprint, HeaderStamp, HeaderDigest string

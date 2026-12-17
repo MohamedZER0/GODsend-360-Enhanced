@@ -64,7 +64,7 @@ for (const mobile of [false, true]) {
       const dialog = page.getByRole('dialog')
       await expect(dialog).toBeVisible()
       await expect(dialog.getByText(/Verdant Circuit · Expansion/)).toBeVisible()
-      await expect(dialog.getByText(/Verdant Circuit · Update/)).toBeVisible()
+      await expect(dialog.getByText('Verdant Circuit · Update', { exact: true })).toBeVisible()
       await expect(dialog.getByText('compatible', { exact: true })).toBeVisible()
       if (!mobile) await capture(page, 'details.png')
       await dialog.getByRole('button', { name: 'Close details' }).click()

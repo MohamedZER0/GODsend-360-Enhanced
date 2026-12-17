@@ -26,10 +26,10 @@ func TestGameAssociations(t *testing.T) {
 		h := syntheticHeader(0xb0000, 1)
 		if n != 2 {
 			copy(h[0x971a:], "TUPD")
-			binary.BigEndian.PutUint32(h[0x971e:], 1)
-			binary.BigEndian.PutUint32(h[0x9722:], uint32(n+2))
+			// Realistic packed encoding: (TU<<8)|base, zero first word.
+			binary.BigEndian.PutUint32(h[0x9722:], uint32(n+2)<<8|1)
 		}
-		binary.BigEndian.PutUint32(h[0x358:], uint32(n+2))
+		binary.BigEndian.PutUint32(h[0x358:], 1)
 		binary.BigEndian.PutUint32(h[0x35c:], 1)
 		putFixture(t, root, path, h)
 	}
@@ -142,6 +142,15 @@ func TestCompatibilityRequiresEvidence(t *testing.T) {
 		if got, reason := compatibility(base, update); got != tc.status {
 			t.Errorf("%+v: %s (%s)", tc, got, reason)
 		}
+	}
+	// TU1 targeting base version 4 is compatible even though 1 < 4.
+	update.BaseVersion, update.MediaID, update.TUNumber, update.Version = 4, base.MediaID, 1, 4
+	if got, reason := compatibility(base, update); got != "compatible" {
+		t.Errorf("TU1/base4: %s (%s)", got, reason)
+	}
+	update.TUNumber, update.Version = 0, 0
+	if got, _ := compatibility(base, update); got != "unknown" {
+		t.Errorf("missing TU number: %s", got)
 	}
 	base.Validation = "incomplete"
 	if got, _ := compatibility(base, update); got != "unknown" {
