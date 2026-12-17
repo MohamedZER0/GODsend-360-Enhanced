@@ -711,3 +711,300 @@ func TestCandidateCompatibilityMatrix(t *testing.T) {
 			sanitizeTUFileName(`..\tu file.bin`), sanitizeTUFileName(".part"))
 	}
 }
+
+// ---- Phase 5B.1 bulk downloads ---------------------------------------------
+
+func tuPlanCandidate(ref string, tuNumber uint32, contentID string, size int64) TitleUpdateCandidate {
+	return TitleUpdateCandidate{
+		Ref: ref, TitleID: tuTestTitle, MediaID: tuTestMedia, BaseVersion: 2,
+		TUNumber: tuNumber, RawVersion: tuNumber, Name: "Example Game",
+		Size: size, ContentID: contentID, SourceHost: "example.test",
+	}
+}
+
+func TestTitleUpdatePlanLatestAllAndSkips(t *testing.T) {
+	payload := syntheticTU(18, 2, "1818181818181818181818181818181818181818")
+	size := int64(len(payload))
+	unknown := tuPlanCandidate("u1", 0, "", size)
+	unknown.MediaID = ""
+	incompatible := tuPlanCandidate("i1", 9, "9999999999999999999999999999999999999999", size)
+	incompatible.MediaID = "11111111"
+	xbox := &fakeTUProvider{name: "xboxunity", payload: payload, cands: []TitleUpdateCandidate{
+		tuPlanCandidate("3", 3, "3333333333333333333333333333333333333333", 0),
+		tuPlanCandidate("10", 10, "1010101010101010101010101010101010101010", size),
+		tuPlanCandidate("18", 18, "1818181818181818181818181818181818181818", size),
+		tuPlanCandidate("5", 5, "5555555555555555555555555555555555555555", size), // already local TU5
+		tuPlanCandidate("12", 12, "1212121212121212121212121212121212121212", size),
+		tuPlanCandidate("12b", 12, "1212121212121212121212121212121212121212", size),
+		unknown, incompatible,
+	}}
+	archive := &fakeTUProvider{name: "internet-archive", payload: payload, cands: []TitleUpdateCandidate{
+		tuPlanCandidate("ia-18", 18, "1818181818181818181818181818181818181818", 0),
+	}}
+	idx, engine := tuFixture(t, []TitleUpdateProvider{xbox, archive}, "")
+	job, err := engine.StartCheck(t.Context(), []string{tuTestTitle}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTUJob(t, engine, job.ID, "completed")
+	// TU12 (first ref) is already staged; its twin is duplicate content.
+	if _, err := idx.db.Exec(`UPDATE title_updates SET status='downloaded'
+	 WHERE provider='xboxunity' AND provider_ref='12'`); err != nil {
+		t.Fatal(err)
+	}
+
+	latest, err := engine.PlanDownload(t.Context(), "latest-compatible", "selected", []string{tuTestTitle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.UpdateCount != 1 || latest.GameCount != 1 || latest.TotalBytes != size ||
+		latest.UnknownSizeCount != 0 || latest.Destination != "/downloads/title-updates" ||
+		len(latest.Games) != 1 || len(latest.Games[0].Updates) != 1 ||
+		latest.Games[0].Updates[0].TUNumber != 18 ||
+		latest.Games[0].Updates[0].Provider != "xboxunity" {
+		t.Fatalf("latest plan = %+v", latest)
+	}
+	if latest.Skipped.Unknown != 1 || latest.Skipped.Incompatible != 1 ||
+		latest.Skipped.AlreadyLocal != 1 || latest.Skipped.AlreadyDownloaded != 1 ||
+		latest.Skipped.Duplicate != 1 || latest.Skipped.NoCompatible != 0 {
+		t.Fatalf("latest skipped = %+v", latest.Skipped)
+	}
+	again, err := engine.PlanDownload(t.Context(), "latest-compatible", "selected", []string{tuTestTitle})
+	if err != nil || again.Hash != latest.Hash || len(latest.Hash) != 64 {
+		t.Fatalf("hash unstable: %q vs %q err=%v", latest.Hash, again.Hash, err)
+	}
+
+	all, err := engine.PlanDownload(t.Context(), "all-compatible", "all", []string{"ignored"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// TU3 (unknown size), TU10, TU18; the archive TU18 twin dedupes
+	// against the xboxunity record with the same ContentID.
+	if all.UpdateCount != 3 || all.UnknownSizeCount != 1 || all.TotalBytes != 2*size ||
+		all.Skipped.Duplicate != 2 || all.Hash == latest.Hash {
+		t.Fatalf("all plan = %+v skipped=%+v", all, all.Skipped)
+	}
+	gotTU := []uint32{}
+	for _, u := range all.Games[0].Updates {
+		gotTU = append(gotTU, u.TUNumber)
+		if u.TUNumber == 18 && u.Provider != "xboxunity" {
+			t.Fatalf("dedupe kept wrong provider: %+v", u)
+		}
+	}
+	if fmt.Sprint(gotTU) != "[3 10 18]" {
+		t.Fatalf("all updates order = %v", gotTU)
+	}
+
+	for _, tc := range []struct {
+		mode, scope string
+		ids         []string
+		want        error
+	}{
+		{"bogus", "all", nil, ErrTUInvalid},
+		{"latest-compatible", "bogus", nil, ErrTUInvalid},
+		{"latest-compatible", "selected", nil, ErrTUInvalid},
+		{"latest-compatible", "selected", []string{"11111111"}, ErrTUTitle},
+		{"latest-compatible", "selected", make([]string, 10001), ErrTUInvalid},
+	} {
+		if _, err := engine.PlanDownload(t.Context(), tc.mode, tc.scope, tc.ids); !errors.Is(err, tc.want) {
+			t.Errorf("plan %s/%s err = %v, want %v", tc.mode, tc.scope, err, tc.want)
+		}
+	}
+
+	// Confirm: hash mismatch refuses, matching hash downloads exactly
+	// the previewed update.
+	if _, err := engine.ConfirmPlan(t.Context(), "latest-compatible", "selected",
+		[]string{tuTestTitle}, strings.Repeat("0", 64)); !errors.Is(err, ErrTUPlanChanged) {
+		t.Fatalf("confirm mismatch err = %v", err)
+	}
+	download, err := engine.ConfirmPlan(t.Context(), "latest-compatible", "selected",
+		[]string{tuTestTitle}, latest.Hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitTUJob(t, engine, download.ID, "completed", "failed")
+	if done.Status != "completed" || done.Success != 1 || done.Percent != 100 ||
+		done.EtaSeconds != 0 || done.UnknownSizeItems != 0 {
+		t.Fatalf("confirm job = %+v", done)
+	}
+	items, err := engine.JobItems(t.Context(), download.ID)
+	if err != nil || len(items) != 1 || items[0].TUNumber != 18 ||
+		items[0].Provider != "xboxunity" || items[0].Filename == "" ||
+		items[0].Name == "" || items[0].ErrorMessage != "" {
+		t.Fatalf("confirm items = %+v err=%v", items, err)
+	}
+	// The previewed set changed (TU18 now downloaded, TU10 is latest).
+	if _, err := engine.ConfirmPlan(t.Context(), "latest-compatible", "selected",
+		[]string{tuTestTitle}, latest.Hash); !errors.Is(err, ErrTUPlanChanged) {
+		t.Fatalf("re-confirm err = %v", err)
+	}
+}
+
+func TestTitleUpdatePlanNothingAndRetryFailedDownloads(t *testing.T) {
+	payload := syntheticTU(18, 2, "1818181818181818181818181818181818181818")
+	unknown := tuPlanCandidate("u1", 0, "", int64(len(payload)))
+	unknown.MediaID = ""
+	incompatible := tuPlanCandidate("i1", 9, "9999999999999999999999999999999999999999", int64(len(payload)))
+	incompatible.MediaID = "11111111"
+	provider := &fakeTUProvider{name: "xboxunity", payload: payload, cands: []TitleUpdateCandidate{
+		tuPlanCandidate("18", 18, "1818181818181818181818181818181818181818", int64(len(payload))),
+		unknown, incompatible,
+	}}
+	idx, engine := tuFixture(t, []TitleUpdateProvider{provider}, "")
+	checkAndGetUpdate(t, engine)
+
+	// Nothing failed yet.
+	if _, err := engine.RetryFailedDownloads(t.Context()); !errors.Is(err, ErrTUNothingToDownload) {
+		t.Fatalf("retry with no failures err = %v", err)
+	}
+	if _, err := idx.db.Exec(`UPDATE title_updates SET status='failed',error_kind='provider_unavailable'`); err != nil {
+		t.Fatal(err)
+	}
+	job, err := engine.RetryFailedDownloads(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done := waitTUJob(t, engine, job.ID, "completed", "failed"); done.Success != 1 || done.Total != 1 {
+		t.Fatalf("retry job = %+v", done)
+	}
+	if provider.fetchCall.Load() != 1 {
+		t.Fatalf("fetch calls = %d, unknown/incompatible must not retry", provider.fetchCall.Load())
+	}
+	title, _ := engine.Title(t.Context(), tuTestTitle)
+	for _, u := range title.Updates {
+		switch u.ProviderRef {
+		case "18":
+			if u.Status != "downloaded" {
+				t.Fatalf("retried update = %+v", u)
+			}
+		default:
+			if u.Status != "failed" {
+				t.Fatalf("excluded update changed: %+v", u)
+			}
+		}
+	}
+	// Only unknown/incompatible failures remain: nothing to retry.
+	if _, err := engine.RetryFailedDownloads(t.Context()); !errors.Is(err, ErrTUNothingToDownload) {
+		t.Fatalf("second retry err = %v", err)
+	}
+
+	// Confirming an empty (hash-matching) plan is nothing_to_download.
+	empty, err := engine.PlanDownload(t.Context(), "latest-compatible", "selected", []string{tuTestTitle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.UpdateCount != 0 || empty.Skipped.NoCompatible != 1 {
+		t.Fatalf("empty plan = %+v", empty)
+	}
+	if _, err := engine.ConfirmPlan(t.Context(), "latest-compatible", "selected",
+		[]string{tuTestTitle}, empty.Hash); !errors.Is(err, ErrTUNothingToDownload) {
+		t.Fatalf("confirm empty err = %v", err)
+	}
+}
+
+func TestTitleUpdateAutoDownloadAfterCheck(t *testing.T) {
+	payload := syntheticTU(18, 2, "1818181818181818181818181818181818181818")
+	unknown := tuPlanCandidate("u1", 0, "", int64(len(payload)))
+	unknown.MediaID = ""
+	newProvider := func(cands []TitleUpdateCandidate) *fakeTUProvider {
+		return &fakeTUProvider{name: "xboxunity", payload: payload, cands: cands}
+	}
+	compatible := tuPlanCandidate("18", 18, "1818181818181818181818181818181818181818", int64(len(payload)))
+
+	// Enabled: compatible downloads automatically, unknown never does.
+	provider := newProvider([]TitleUpdateCandidate{compatible, unknown})
+	idx, engine := tuFixture(t, []TitleUpdateProvider{provider}, "")
+	settings, err := idx.TitleUpdateSettings(t.Context())
+	if err != nil || settings.AutoDownloadCompatible {
+		t.Fatalf("auto default = %+v err=%v", settings, err)
+	}
+	if _, err := idx.SetTitleUpdateSettings(t.Context(),
+		TitleUpdateSettings{AutoDownloadCompatible: true}); err != nil {
+		t.Fatal(err)
+	}
+	if settings, err = idx.TitleUpdateSettings(t.Context()); err != nil ||
+		!settings.AutoDownloadCompatible {
+		t.Fatalf("auto persisted = %+v err=%v", settings, err)
+	}
+	job, err := engine.StartCheck(t.Context(), []string{tuTestTitle}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTUJob(t, engine, job.ID, "completed")
+	deadline := time.Now().Add(10 * time.Second)
+	var download *TitleUpdateJob
+	for time.Now().Before(deadline) && download == nil {
+		jobs, err := engine.Jobs(t.Context(), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range jobs {
+			if jobs[i].Kind == "download" && jobs[i].Status == "completed" {
+				download = &jobs[i]
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if download == nil || download.Success != 1 || provider.fetchCall.Load() != 1 {
+		t.Fatalf("auto download job = %+v fetch=%d", download, provider.fetchCall.Load())
+	}
+	title, _ := engine.Title(t.Context(), tuTestTitle)
+	for _, u := range title.Updates {
+		if u.ProviderRef == "18" && u.Status != "downloaded" {
+			t.Fatalf("auto-downloaded update = %+v", u)
+		}
+		if u.ProviderRef == "u1" && u.Status != "available" {
+			t.Fatalf("unknown update auto-downloaded: %+v", u)
+		}
+	}
+
+	// Disabled (default): check only, no download job.
+	provider2 := newProvider([]TitleUpdateCandidate{compatible})
+	_, engine2 := tuFixture(t, []TitleUpdateProvider{provider2}, "")
+	job, err = engine2.StartCheck(t.Context(), []string{tuTestTitle}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTUJob(t, engine2, job.ID, "completed")
+	time.Sleep(300 * time.Millisecond)
+	if jobs, _ := engine2.Jobs(t.Context(), 10); len(jobs) != 1 || provider2.fetchCall.Load() != 0 {
+		t.Fatalf("disabled auto created jobs = %+v fetch=%d", jobs, provider2.fetchCall.Load())
+	}
+
+	// Enabled but only unknown candidates: nothing downloads.
+	provider3 := newProvider([]TitleUpdateCandidate{unknown})
+	idx3, engine3 := tuFixture(t, []TitleUpdateProvider{provider3}, "")
+	if _, err := idx3.SetTitleUpdateSettings(t.Context(),
+		TitleUpdateSettings{AutoDownloadCompatible: true}); err != nil {
+		t.Fatal(err)
+	}
+	job, err = engine3.StartCheck(t.Context(), []string{tuTestTitle}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTUJob(t, engine3, job.ID, "completed")
+	time.Sleep(300 * time.Millisecond)
+	if jobs, _ := engine3.Jobs(t.Context(), 10); len(jobs) != 1 || provider3.fetchCall.Load() != 0 {
+		t.Fatalf("unknown-only auto created jobs = %+v fetch=%d", jobs, provider3.fetchCall.Load())
+	}
+}
+
+func TestTitleUpdateJobProgressAndErrorMessages(t *testing.T) {
+	if percent, eta := tuJobProgress(TitleUpdateJob{Kind: "download", Status: "running",
+		Total: 2, Pending: 1, Running: 1, UnknownSizeItems: 1}); percent != -1 || eta != -1 {
+		t.Fatalf("unknown-size progress = %d/%d", percent, eta)
+	}
+	if percent, eta := tuJobProgress(TitleUpdateJob{Kind: "download", Status: "running",
+		Total: 1, Running: 1, BytesDone: 250, BytesTotal: 1000, SpeedBPS: 100}); percent != 25 || eta != 8 {
+		t.Fatalf("download progress = %d/%d", percent, eta)
+	}
+	if percent, eta := tuJobProgress(TitleUpdateJob{Kind: "check", Status: "running",
+		Total: 4, Success: 1, Failed: 1, Pending: 2}); percent != 50 || eta != -1 {
+		t.Fatalf("check progress = %d/%d", percent, eta)
+	}
+	if TUErrorMessage("") != "" || TUErrorMessage("provider_unavailable") == "" ||
+		TUErrorMessage("content_id_mismatch") == TUErrorMessage("bogus_kind") ||
+		TUErrorMessage("bogus_kind") == "" {
+		t.Fatal("error messages not mapped")
+	}
+}

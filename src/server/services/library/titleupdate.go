@@ -37,6 +37,8 @@ var (
 	ErrTUInsufficientSpace    = errors.New("library: insufficient space in downloads area")
 	ErrTUIncompatible         = errors.New("library: title update is incompatible")
 	ErrTUConfirmation         = errors.New("library: batch download requires confirmation")
+	ErrTUPlanChanged          = errors.New("library: title update download plan changed")
+	ErrTUNothingToDownload    = errors.New("library: no title updates to download")
 )
 
 // TitleUpdateCandidate is one provider discovery. Zero/empty fields are
@@ -78,6 +80,7 @@ const (
 	settingTUXboxUnity = "title_updates_xboxunity_enabled"
 	settingTUArchive   = "title_updates_internet_archive_enabled"
 	settingTUItems     = "title_updates_archive_items"
+	settingTUAuto      = "title_updates_auto_download_compatible"
 )
 
 // ArchiveItemIDPattern is the allowlist identifier shape shared with the
@@ -91,6 +94,12 @@ type TitleUpdateSettings struct {
 	XboxUnityEnabled       bool
 	InternetArchiveEnabled bool
 	ArchiveItems           []string
+	// AutoDownloadCompatible is opt-in (default off): after a check job
+	// finishes with at least one successful title, the latest missing
+	// compatible update per base edition is staged automatically.
+	// Unknown/incompatible updates are never auto-downloaded and
+	// nothing is installed or activated.
+	AutoDownloadCompatible bool
 }
 
 func (i *Index) TitleUpdateSettings(ctx context.Context) (TitleUpdateSettings, error) {
@@ -98,7 +107,8 @@ func (i *Index) TitleUpdateSettings(ctx context.Context) (TitleUpdateSettings, e
 	for _, f := range []struct {
 		key string
 		dst *bool
-	}{{settingTUXboxUnity, &s.XboxUnityEnabled}, {settingTUArchive, &s.InternetArchiveEnabled}} {
+	}{{settingTUXboxUnity, &s.XboxUnityEnabled}, {settingTUArchive, &s.InternetArchiveEnabled},
+		{settingTUAuto, &s.AutoDownloadCompatible}} {
 		v, ok, err := i.getSetting(ctx, f.key)
 		if err != nil {
 			return s, err
@@ -163,6 +173,7 @@ func (i *Index) SetTitleUpdateSettings(ctx context.Context, s TitleUpdateSetting
 		settingTUXboxUnity: boolValue(s.XboxUnityEnabled),
 		settingTUArchive:   boolValue(s.InternetArchiveEnabled),
 		settingTUItems:     string(items),
+		settingTUAuto:      boolValue(s.AutoDownloadCompatible),
 	} {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO app_settings(key,value) VALUES(?,?)
 		 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value); err != nil {
@@ -756,10 +767,17 @@ type TitleUpdateJob struct {
 	BytesDone  int64
 	BytesTotal int64
 	SpeedBPS   int64
-	CreatedMS  int64
-	StartedMS  int64
-	FinishedMS int64
-	Error      string
+	// Percent is 0-100, or -1 when indeterminate (a download job with
+	// pending/running items of unknown size). Check jobs report item
+	// progress. EtaSeconds is -1 when unknown. UnknownSizeItems counts
+	// pending/running download items with no known size.
+	Percent          int
+	EtaSeconds       int64
+	UnknownSizeItems int
+	CreatedMS        int64
+	StartedMS        int64
+	FinishedMS       int64
+	Error            string
 }
 
 // TitleUpdateJobItem is one title (check) or update (download) in a job.
@@ -775,13 +793,21 @@ type TitleUpdateJobItem struct {
 	Attempts   int
 	ErrorKind  string
 	UpdatedMS  int64
+	// Enriched on read by JobItems: catalog game name (fallback the
+	// update name), plus update evidence and a human error message.
+	Name         string
+	TUNumber     uint32
+	Provider     string
+	Filename     string
+	ErrorMessage string
 }
 
 const tuJobColumns = `j.id,j.kind,j.status,j.total,j.created_ms,j.started_ms,j.finished_ms,j.error,
  coalesce(sum(i.status='pending'),0),coalesce(sum(i.status='running'),0),
  coalesce(sum(i.status='success'),0),coalesce(sum(i.status='failed'),0),
  coalesce(sum(i.status='skipped'),0),coalesce(sum(i.bytes_done),0),
- coalesce(sum(i.bytes_total),0),coalesce(sum(CASE WHEN i.status='running' THEN i.speed_bps ELSE 0 END),0)`
+ coalesce(sum(i.bytes_total),0),coalesce(sum(CASE WHEN i.status='running' THEN i.speed_bps ELSE 0 END),0),
+ coalesce(sum(CASE WHEN j.kind='download' AND i.bytes_total=0 AND i.status IN ('pending','running') THEN 1 ELSE 0 END),0)`
 
 const tuJobFrom = ` FROM title_update_jobs j LEFT JOIN title_update_job_items i ON i.job_id=j.id `
 
@@ -789,7 +815,10 @@ func scanTUJob(row interface{ Scan(...any) error }) (TitleUpdateJob, error) {
 	var j TitleUpdateJob
 	err := row.Scan(&j.ID, &j.Kind, &j.Status, &j.Total, &j.CreatedMS, &j.StartedMS,
 		&j.FinishedMS, &j.Error, &j.Pending, &j.Running, &j.Success, &j.Failed,
-		&j.Skipped, &j.BytesDone, &j.BytesTotal, &j.SpeedBPS)
+		&j.Skipped, &j.BytesDone, &j.BytesTotal, &j.SpeedBPS, &j.UnknownSizeItems)
+	if err == nil {
+		j.Percent, j.EtaSeconds = tuJobProgress(j)
+	}
 	return j, err
 }
 
@@ -827,24 +856,181 @@ func (e *TitleUpdateEngine) JobItems(ctx context.Context, jobID int64) ([]TitleU
 	if _, err := e.idx.tuJob(ctx, jobID); err != nil {
 		return nil, err
 	}
-	rows, err := e.idx.db.QueryContext(ctx, `SELECT job_id,item_key,title_id,update_id,status,
-	 bytes_done,bytes_total,speed_bps,attempts,error_kind,updated_ms
-	 FROM title_update_job_items WHERE job_id=? ORDER BY rowid`, jobID)
+	rows, err := e.idx.db.QueryContext(ctx, `SELECT i.job_id,i.item_key,i.title_id,i.update_id,i.status,
+	 i.bytes_done,i.bytes_total,i.speed_bps,i.attempts,i.error_kind,i.updated_ms,
+	 coalesce(u.name,''),coalesce(u.tu_number,0),coalesce(u.provider,''),coalesce(u.filename,'')
+	 FROM title_update_job_items i LEFT JOIN title_updates u ON u.id=i.update_id
+	 WHERE i.job_id=? ORDER BY i.rowid`, jobID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []TitleUpdateJobItem{}
+	updateNames := []string{}
 	for rows.Next() {
 		var item TitleUpdateJobItem
+		var updateName string
 		if err := rows.Scan(&item.JobID, &item.ItemKey, &item.TitleID, &item.UpdateID, &item.Status,
 			&item.BytesDone, &item.BytesTotal, &item.SpeedBPS, &item.Attempts,
-			&item.ErrorKind, &item.UpdatedMS); err != nil {
+			&item.ErrorKind, &item.UpdatedMS, &updateName, &item.TUNumber,
+			&item.Provider, &item.Filename); err != nil {
 			return nil, err
 		}
+		item.ErrorMessage = TUErrorMessage(item.ErrorKind)
 		out = append(out, item)
+		updateNames = append(updateNames, updateName)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Catalog game name wins; the update name is the fallback for
+	// titles no longer (or not yet) in the catalog.
+	titles, _, err := e.idx.tuCatalog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if d := titles[out[i].TitleID]; d != nil && d.name != "" {
+			out[i].Name = d.name
+		} else if updateNames[i] != "" {
+			out[i].Name = updateNames[i]
+		} else if out[i].TitleID != "" {
+			out[i].Name = "Title " + out[i].TitleID
+		}
+	}
+	return out, nil
+}
+
+// tuJobProgress derives percent/ETA aggregates for a scanned job.
+func tuJobProgress(j TitleUpdateJob) (int, int64) {
+	remainingItems := j.Pending + j.Running
+	if j.Kind != "download" {
+		if j.Total <= 0 {
+			return 100, 0
+		}
+		done := j.Success + j.Failed + j.Skipped
+		percent := done * 100 / j.Total
+		if percent > 100 {
+			percent = 100
+		}
+		eta := int64(-1)
+		if remainingItems == 0 {
+			eta = 0
+		}
+		return percent, eta
+	}
+	eta := int64(-1)
+	if remainingItems == 0 {
+		eta = 0
+	} else if j.UnknownSizeItems == 0 && j.SpeedBPS > 0 && j.BytesTotal > j.BytesDone {
+		eta = (j.BytesTotal - j.BytesDone + j.SpeedBPS - 1) / j.SpeedBPS
+	}
+	switch {
+	case j.Status == "completed" && remainingItems == 0:
+		return 100, eta
+	case j.UnknownSizeItems > 0:
+		return -1, eta
+	case j.BytesTotal == 0 && remainingItems > 0:
+		return -1, eta
+	case j.BytesTotal == 0:
+		return 100, eta
+	default:
+		percent := int(j.BytesDone * 100 / j.BytesTotal)
+		if percent > 100 {
+			percent = 100
+		}
+		if percent < 0 {
+			percent = 0
+		}
+		return percent, eta
+	}
+}
+
+// TUErrorMessage maps a stored error kind to a human-readable string
+// for the download manager. Empty kind means no error.
+func TUErrorMessage(kind string) string {
+	switch kind {
+	case "":
+		return ""
+	case "provider_unavailable":
+		return "The provider is unavailable. Try again later."
+	case "timeout":
+		return "The provider timed out. Try again later."
+	case "not_found":
+		return "The title update was not found at the provider."
+	case "size_mismatch":
+		return "The downloaded file size did not match the expected size."
+	case "invalid_package":
+		return "The downloaded file is not a valid title update package."
+	case "content_id_mismatch":
+		return "The downloaded package content ID did not match the expected update."
+	case "incompatible_update":
+		return "This update is incompatible with your game edition."
+	case "provider_disabled":
+		return "The provider for this update is disabled."
+	case "downloads_unavailable":
+		return "The downloads area is unavailable."
+	case "insufficient_space":
+		return "There is not enough free space in the downloads area."
+	case "unsafe_path":
+		return "The staging path was rejected as unsafe."
+	case "file_missing":
+		return "The staged file is missing from the downloads area."
+	case "hash_mismatch":
+		return "The staged file hash does not match the recorded download."
+	case "malformed_response":
+		return "The provider returned a malformed response."
+	case "auth_failed":
+		return "Provider authentication failed."
+	case "unsupported_media":
+		return "The provider returned unsupported media."
+	case "interrupted":
+		return "The job was interrupted and can be resumed."
+	case "items_failed":
+		return "All items in this job failed."
+	default:
+		return "The operation failed. Try again later."
+	}
+}
+
+// ---- Download plan (Phase 5B.1) --------------------------------------------
+
+// TitleUpdatePlanSkipped counts candidates excluded from a plan.
+// AlreadyDownloaded, AlreadyLocal, Unknown, Incompatible and Duplicate
+// are per-candidate counts; NoCompatible counts scoped games with no
+// compatible missing update to download.
+type TitleUpdatePlanSkipped struct {
+	AlreadyDownloaded int
+	AlreadyLocal      int
+	Unknown           int
+	Incompatible      int
+	Duplicate         int
+	NoCompatible      int
+}
+
+// TitleUpdatePlanGame is one game with updates chosen by a plan.
+type TitleUpdatePlanGame struct {
+	TitleID string
+	Name    string
+	Updates []TitleUpdate
+}
+
+// TitleUpdatePlan is a dry-run bulk download selection. Hash binds the
+// mode, scope, scoped titles and chosen updates so ConfirmPlan can
+// detect any change between preview and confirmation. Planning never
+// downloads, installs or activates anything, and never selects
+// unknown or incompatible updates.
+type TitleUpdatePlan struct {
+	Hash             string
+	Mode             string // latest-compatible, all-compatible
+	Scope            string // selected, all
+	Games            []TitleUpdatePlanGame
+	UpdateCount      int
+	GameCount        int
+	TotalBytes       int64
+	UnknownSizeCount int
+	Destination      string
+	Skipped          TitleUpdatePlanSkipped
 }
 
 func tuNowMS() int64 { return time.Now().UTC().Truncate(time.Millisecond).UnixMilli() }

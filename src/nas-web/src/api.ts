@@ -80,6 +80,8 @@ export const messages: Record<string, string> = {
   invalid_job_mode: 'Unknown artwork job mode.',
   invalid_transition: 'That job action is not available in its current state.',
   title_not_found: 'That title is not in the catalog. Run a library scan and try again.',
+  plan_changed: 'The download plan changed. Review the refreshed plan and confirm again.',
+  nothing_to_download: 'There is nothing to download.',
 }
 let token = ''
 export function session(s: Session) {
@@ -100,7 +102,11 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
     const { error } = await res.json().catch(() => ({}))
     if ((res.status === 401 && error !== 'invalid_credentials') || error === 'csrf')
       window.dispatchEvent(new Event('expired'))
-    throw new Error(messages[error] || 'Request failed. Refresh and try again.')
+    // Keep the machine-readable code on the error so callers can react to
+    // specific failures (e.g. plan_changed) without matching message text.
+    const failure = new Error(messages[error] || 'Request failed. Refresh and try again.')
+    ;(failure as Error & { code?: string }).code = error
+    throw failure
   }
   return res.json()
 }

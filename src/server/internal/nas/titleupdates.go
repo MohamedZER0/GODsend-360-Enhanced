@@ -124,22 +124,25 @@ type tuTitleDTO struct {
 }
 
 type tuJobDTO struct {
-	ID         int64  `json:"id"`
-	Kind       string `json:"kind"`
-	Status     string `json:"status"`
-	Total      int    `json:"total"`
-	Pending    int    `json:"pending"`
-	Running    int    `json:"running"`
-	Success    int    `json:"success"`
-	Failed     int    `json:"failed"`
-	Skipped    int    `json:"skipped"`
-	BytesDone  int64  `json:"bytesDone"`
-	BytesTotal int64  `json:"bytesTotal"`
-	SpeedBPS   int64  `json:"speedBps"`
-	CreatedMS  int64  `json:"createdMs"`
-	StartedMS  int64  `json:"startedMs"`
-	FinishedMS int64  `json:"finishedMs"`
-	Error      string `json:"error"`
+	ID               int64  `json:"id"`
+	Kind             string `json:"kind"`
+	Status           string `json:"status"`
+	Total            int    `json:"total"`
+	Pending          int    `json:"pending"`
+	Running          int    `json:"running"`
+	Success          int    `json:"success"`
+	Failed           int    `json:"failed"`
+	Skipped          int    `json:"skipped"`
+	BytesDone        int64  `json:"bytesDone"`
+	BytesTotal       int64  `json:"bytesTotal"`
+	SpeedBPS         int64  `json:"speedBps"`
+	Percent          int    `json:"percent"`
+	EtaSeconds       int64  `json:"etaSeconds"`
+	UnknownSizeItems int    `json:"unknownSizeItems"`
+	CreatedMS        int64  `json:"createdMs"`
+	StartedMS        int64  `json:"startedMs"`
+	FinishedMS       int64  `json:"finishedMs"`
+	Error            string `json:"error"`
 }
 
 func projectTUJob(j library.TitleUpdateJob) tuJobDTO {
@@ -147,27 +150,103 @@ func projectTUJob(j library.TitleUpdateJob) tuJobDTO {
 		ID: j.ID, Kind: j.Kind, Status: j.Status, Total: j.Total,
 		Pending: j.Pending, Running: j.Running, Success: j.Success,
 		Failed: j.Failed, Skipped: j.Skipped, BytesDone: j.BytesDone,
-		BytesTotal: j.BytesTotal, SpeedBPS: j.SpeedBPS, CreatedMS: j.CreatedMS,
+		BytesTotal: j.BytesTotal, SpeedBPS: j.SpeedBPS, Percent: j.Percent,
+		EtaSeconds: j.EtaSeconds, UnknownSizeItems: j.UnknownSizeItems,
+		CreatedMS: j.CreatedMS,
 		StartedMS: j.StartedMS, FinishedMS: j.FinishedMS, Error: j.Error,
 	}
 }
 
 type tuJobItemDTO struct {
-	ItemKey    string `json:"itemKey"`
-	TitleID    string `json:"titleId"`
-	UpdateID   int64  `json:"updateId"`
-	Status     string `json:"status"`
-	BytesDone  int64  `json:"bytesDone"`
-	BytesTotal int64  `json:"bytesTotal"`
-	SpeedBPS   int64  `json:"speedBps"`
-	Attempts   int    `json:"attempts"`
-	ErrorKind  string `json:"errorKind"`
+	ItemKey      string `json:"itemKey"`
+	TitleID      string `json:"titleId"`
+	UpdateID     int64  `json:"updateId"`
+	Status       string `json:"status"`
+	BytesDone    int64  `json:"bytesDone"`
+	BytesTotal   int64  `json:"bytesTotal"`
+	SpeedBPS     int64  `json:"speedBps"`
+	Attempts     int    `json:"attempts"`
+	ErrorKind    string `json:"errorKind"`
+	Name         string `json:"name"`
+	TUNumber     uint32 `json:"tuNumber"`
+	Provider     string `json:"provider"`
+	Filename     string `json:"filename"`
+	ErrorMessage string `json:"errorMessage"`
+}
+
+type tuPlanUpdateDTO struct {
+	ID       int64  `json:"id"`
+	TUNumber uint32 `json:"tuNumber"`
+	MediaID  string `json:"mediaId"`
+	Provider string `json:"provider"`
+	Size     int64  `json:"size"`
+	Filename string `json:"filename"`
+}
+
+type tuPlanGameDTO struct {
+	TitleID string            `json:"titleId"`
+	Name    string            `json:"name"`
+	Updates []tuPlanUpdateDTO `json:"updates"`
+}
+
+type tuPlanSkippedDTO struct {
+	AlreadyDownloaded int `json:"alreadyDownloaded"`
+	AlreadyLocal      int `json:"alreadyLocal"`
+	Unknown           int `json:"unknown"`
+	Incompatible      int `json:"incompatible"`
+	Duplicate         int `json:"duplicate"`
+	NoCompatible      int `json:"noCompatible"`
+}
+
+type tuPlanDTO struct {
+	PlanHash         string           `json:"planHash"`
+	Mode             string           `json:"mode"`
+	Scope            string           `json:"scope"`
+	GameCount        int              `json:"gameCount"`
+	UpdateCount      int              `json:"updateCount"`
+	TotalBytes       int64            `json:"totalBytes"`
+	UnknownSizeCount int              `json:"unknownSizeCount"`
+	Destination      string           `json:"destination"`
+	Skipped          tuPlanSkippedDTO `json:"skipped"`
+	Games            []tuPlanGameDTO  `json:"games"`
+}
+
+func projectTUPlan(plan library.TitleUpdatePlan) tuPlanDTO {
+	out := tuPlanDTO{
+		PlanHash: plan.Hash, Mode: plan.Mode, Scope: plan.Scope,
+		GameCount: plan.GameCount, UpdateCount: plan.UpdateCount,
+		TotalBytes: plan.TotalBytes, UnknownSizeCount: plan.UnknownSizeCount,
+		Destination: plan.Destination, Games: []tuPlanGameDTO{},
+		Skipped: tuPlanSkippedDTO{
+			AlreadyDownloaded: plan.Skipped.AlreadyDownloaded,
+			AlreadyLocal:      plan.Skipped.AlreadyLocal,
+			Unknown:           plan.Skipped.Unknown,
+			Incompatible:      plan.Skipped.Incompatible,
+			Duplicate:         plan.Skipped.Duplicate,
+			NoCompatible:      plan.Skipped.NoCompatible,
+		},
+	}
+	for _, game := range plan.Games {
+		projected := tuPlanGameDTO{
+			TitleID: game.TitleID, Name: displayText(game.Name),
+			Updates: []tuPlanUpdateDTO{},
+		}
+		for _, u := range game.Updates {
+			projected.Updates = append(projected.Updates, tuPlanUpdateDTO{
+				ID: u.ID, TUNumber: u.TUNumber, MediaID: u.MediaID,
+				Provider: u.Provider, Size: u.Size, Filename: u.Filename,
+			})
+		}
+		out.Games = append(out.Games, projected)
+	}
+	return out
 }
 
 type tuSettingsDTO struct {
 	XboxUnityTitleUpdatesEnabled bool     `json:"xboxUnityTitleUpdatesEnabled"`
 	InternetArchiveEnabled       bool     `json:"internetArchiveEnabled"`
 	ArchiveItems                 []string `json:"archiveItems"`
+	AutoDownloadCompatible       bool     `json:"autoDownloadCompatible"`
 	DownloadsAvailable           bool     `json:"downloadsAvailable"`
 	DownloadsFreeBytes           int64    `json:"downloadsFreeBytes"`
 	XboxUnityProviderEnabled     bool     `json:"xboxUnityProviderEnabled"`
@@ -299,6 +378,10 @@ func tuError(w http.ResponseWriter, err error) {
 		fail(w, 409, "incompatible_update")
 	case errors.Is(err, library.ErrTUConfirmation):
 		fail(w, 409, "confirmation_required")
+	case errors.Is(err, library.ErrTUPlanChanged):
+		fail(w, 409, "plan_changed")
+	case errors.Is(err, library.ErrTUNothingToDownload):
+		fail(w, 409, "nothing_to_download")
 	case errors.Is(err, library.ErrTUInvalid):
 		fail(w, 400, "invalid_request")
 	default:
@@ -450,7 +533,7 @@ func registerTitleUpdates(mux *http.ServeMux, idx *library.Index, engine *librar
 			TitleIDs []string `json:"titleIds"`
 			All      bool     `json:"all"`
 		}
-		if !decode(w, r, &body) {
+		if !decodeLarge(w, r, &body, 1<<20) {
 			return
 		}
 		job, err := engine.StartCheck(r.Context(), body.TitleIDs, body.All)
@@ -471,6 +554,57 @@ func registerTitleUpdates(mux *http.ServeMux, idx *library.Index, engine *librar
 			return
 		}
 		job, err := engine.StartDownload(r.Context(), body.UpdateIDs, body.Confirm, body.AllowUnknown)
+		if err != nil {
+			tuError(w, err)
+			return
+		}
+		respond(w, 202, projectTUJob(job))
+	})
+
+	// Bulk download plan: dry-run preview, then confirm by hash.
+	// Unknown/incompatible updates are never selected; confirming
+	// only stages downloads under /downloads.
+	mux.HandleFunc("POST "+base+"/download-plan", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Mode     string   `json:"mode"`
+			Scope    string   `json:"scope"`
+			TitleIDs []string `json:"titleIds"`
+		}
+		if !decodeLarge(w, r, &body, 1<<20) {
+			return
+		}
+		plan, err := engine.PlanDownload(r.Context(), body.Mode, body.Scope, body.TitleIDs)
+		if err != nil {
+			tuError(w, err)
+			return
+		}
+		respond(w, 200, projectTUPlan(plan))
+	})
+
+	mux.HandleFunc("POST "+base+"/download-plan/confirm", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Mode     string   `json:"mode"`
+			Scope    string   `json:"scope"`
+			TitleIDs []string `json:"titleIds"`
+			PlanHash string   `json:"planHash"`
+		}
+		if !decodeLarge(w, r, &body, 1<<20) {
+			return
+		}
+		job, err := engine.ConfirmPlan(r.Context(), body.Mode, body.Scope, body.TitleIDs, body.PlanHash)
+		if err != nil {
+			tuError(w, err)
+			return
+		}
+		respond(w, 202, projectTUJob(job))
+	})
+
+	mux.HandleFunc("POST "+base+"/retry-failed-downloads", func(w http.ResponseWriter, r *http.Request) {
+		var body struct{}
+		if !decode(w, r, &body) {
+			return
+		}
+		job, err := engine.RetryFailedDownloads(r.Context())
 		if err != nil {
 			tuError(w, err)
 			return
@@ -520,6 +654,9 @@ func registerTitleUpdates(mux *http.ServeMux, idx *library.Index, engine *librar
 				ItemKey: item.ItemKey, TitleID: item.TitleID, UpdateID: item.UpdateID,
 				Status: item.Status, BytesDone: item.BytesDone, BytesTotal: item.BytesTotal,
 				SpeedBPS: item.SpeedBPS, Attempts: item.Attempts, ErrorKind: item.ErrorKind,
+				Name: displayText(item.Name), TUNumber: item.TUNumber,
+				Provider: item.Provider, Filename: item.Filename,
+				ErrorMessage: item.ErrorMessage,
 			}
 		}
 		respond(w, 200, map[string]any{"items": out})
@@ -613,6 +750,7 @@ func registerTitleUpdates(mux *http.ServeMux, idx *library.Index, engine *librar
 			XboxUnityTitleUpdatesEnabled: settings.XboxUnityEnabled,
 			InternetArchiveEnabled:       settings.InternetArchiveEnabled,
 			ArchiveItems:                 items,
+			AutoDownloadCompatible:       settings.AutoDownloadCompatible,
 			DownloadsAvailable:           available,
 			DownloadsFreeBytes:           free,
 			XboxUnityProviderEnabled:     cfg.Enabled,
@@ -634,6 +772,7 @@ func registerTitleUpdates(mux *http.ServeMux, idx *library.Index, engine *librar
 			XboxUnityTitleUpdatesEnabled *bool     `json:"xboxUnityTitleUpdatesEnabled"`
 			InternetArchiveEnabled       *bool     `json:"internetArchiveEnabled"`
 			ArchiveItems                 *[]string `json:"archiveItems"`
+			AutoDownloadCompatible       *bool     `json:"autoDownloadCompatible"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -651,6 +790,9 @@ func registerTitleUpdates(mux *http.ServeMux, idx *library.Index, engine *librar
 		}
 		if body.ArchiveItems != nil {
 			settings.ArchiveItems = *body.ArchiveItems
+		}
+		if body.AutoDownloadCompatible != nil {
+			settings.AutoDownloadCompatible = *body.AutoDownloadCompatible
 		}
 		if _, err := idx.SetTitleUpdateSettings(r.Context(), settings); err != nil {
 			tuError(w, err)

@@ -20,7 +20,7 @@ import (
 	"godsend/services/library"
 )
 
-const Version = "0.6.0"
+const Version = "0.6.1"
 
 type event struct {
 	At     time.Time `json:"at"`

@@ -313,3 +313,84 @@ func TestTitleUpdateRoutesRequireAuthAndCSRF(t *testing.T) {
 		t.Errorf("check without providers: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestTitleUpdatePlanEndpointsAndAutoSetting(t *testing.T) {
+	_, mux, _ := tuFixture(t)
+
+	// Check first (auto-download off by default).
+	w := tuDo(t, mux, "POST", "/title-updates/titles/4E4D080B/check", `{}`, 202)
+	var job map[string]any
+	if json.Unmarshal(w.Body.Bytes(), &job) != nil {
+		t.Fatal(w.Body.String())
+	}
+	done := tuWaitJob(t, mux, job["id"].(float64))
+	if done["percent"] != float64(100) || done["etaSeconds"] != float64(0) ||
+		done["unknownSizeItems"] != float64(0) {
+		t.Fatalf("job aggregates = %v", done)
+	}
+	w = tuDo(t, mux, "GET", fmt.Sprintf("/title-updates/jobs/%d/items", int64(job["id"].(float64))), "", 200)
+	for _, key := range []string{`"name":`, `"tuNumber":`, `"provider":`, `"filename":`, `"errorMessage":""`} {
+		if !strings.Contains(w.Body.String(), key) {
+			t.Fatalf("item missing %s: %s", key, w.Body.String())
+		}
+	}
+
+	// The fixture's compatible TU18 shares its ContentID with the
+	// local catalog TU, so the plan skips it as already local; the
+	// other candidate is incompatible. Nothing is selected.
+	w = tuDo(t, mux, "POST", "/title-updates/download-plan",
+		`{"mode":"latest-compatible","scope":"selected","titleIds":["4E4D080B"]}`, 200)
+	var plan struct {
+		PlanHash    string `json:"planHash"`
+		UpdateCount int    `json:"updateCount"`
+		Destination string `json:"destination"`
+		Skipped     struct {
+			AlreadyLocal int `json:"alreadyLocal"`
+			Incompatible int `json:"incompatible"`
+			NoCompatible int `json:"noCompatible"`
+		} `json:"skipped"`
+		Games []any `json:"games"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &plan) != nil || plan.UpdateCount != 0 ||
+		plan.Destination != "/downloads/title-updates" || len(plan.PlanHash) != 64 ||
+		plan.Skipped.AlreadyLocal != 1 || plan.Skipped.Incompatible != 1 ||
+		plan.Skipped.NoCompatible != 1 || plan.Games == nil {
+		t.Fatalf("plan = %s", w.Body.String())
+	}
+	tuDo(t, mux, "POST", "/title-updates/download-plan",
+		`{"mode":"bogus","scope":"all"}`, 400)
+	w = tuDo(t, mux, "POST", "/title-updates/download-plan/confirm",
+		`{"mode":"latest-compatible","scope":"selected","titleIds":["4E4D080B"],"planHash":"`+
+			strings.Repeat("0", 64)+`"}`, 409)
+	if !strings.Contains(w.Body.String(), "plan_changed") {
+		t.Fatalf("confirm mismatch = %s", w.Body.String())
+	}
+	w = tuDo(t, mux, "POST", "/title-updates/download-plan/confirm",
+		`{"mode":"latest-compatible","scope":"selected","titleIds":["4E4D080B"],"planHash":"`+
+			plan.PlanHash+`"}`, 409)
+	if !strings.Contains(w.Body.String(), "nothing_to_download") {
+		t.Fatalf("confirm empty = %s", w.Body.String())
+	}
+	w = tuDo(t, mux, "POST", "/title-updates/retry-failed-downloads", `{}`, 409)
+	if !strings.Contains(w.Body.String(), "nothing_to_download") {
+		t.Fatalf("retry failed = %s", w.Body.String())
+	}
+
+	// autoDownloadCompatible round-trips and partial updates keep it.
+	w = tuDo(t, mux, "GET", "/title-updates/settings", "", 200)
+	if !strings.Contains(w.Body.String(), `"autoDownloadCompatible":false`) {
+		t.Fatalf("settings default = %s", w.Body.String())
+	}
+	w = tuDo(t, mux, "POST", "/title-updates/settings", `{"autoDownloadCompatible":true}`, 200)
+	if !strings.Contains(w.Body.String(), `"autoDownloadCompatible":true`) {
+		t.Fatalf("settings auto on = %s", w.Body.String())
+	}
+	w = tuDo(t, mux, "POST", "/title-updates/settings", `{}`, 200)
+	if !strings.Contains(w.Body.String(), `"autoDownloadCompatible":true`) {
+		t.Fatalf("settings partial kept auto = %s", w.Body.String())
+	}
+	w = tuDo(t, mux, "POST", "/title-updates/settings", `{"autoDownloadCompatible":false}`, 200)
+	if !strings.Contains(w.Body.String(), `"autoDownloadCompatible":false`) {
+		t.Fatalf("settings auto off = %s", w.Body.String())
+	}
+}
