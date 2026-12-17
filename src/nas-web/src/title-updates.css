@@ -274,3 +274,197 @@
     justify-content: center;
   }
 }
+
+/* Phase 5B.1: bulk selection, download plan, download manager. */
+.tu-selection-bar,
+.tu-bulk-bar,
+.tu-pagination {
+  align-items: center;
+}
+.tu-selected-count {
+  display: inline-flex;
+  align-items: center;
+  min-height: 38px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--selected);
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.tu-pagination span {
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+/* Keep the select checkbox and the View updates action reachable without
+   horizontal scrolling: pin the first and last columns of the games table. */
+.tu-games-table th:first-child,
+.tu-games-table td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--panel);
+}
+.tu-games-table th:last-child,
+.tu-games-table tr:not(.tu-expanded) > td:last-child {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background: var(--panel);
+  box-shadow: -10px 0 10px -10px rgb(0 0 0 / 45%);
+  white-space: nowrap;
+}
+.tu-games-table th:first-child,
+.tu-games-table th:last-child {
+  z-index: 2;
+  background: var(--soft);
+}
+.tu-games-table tr.tu-expanded > td {
+  position: static;
+}
+.tu-plan-list {
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 14px;
+  background: var(--panel);
+}
+.tu-plan-list ul {
+  margin: 4px 0;
+  padding-left: 18px;
+  color: var(--muted);
+  line-height: 1.6;
+  font-size: 13px;
+}
+.tu-plan-list > ul {
+  padding-left: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+.tu-plan-list b {
+  color: var(--text);
+}
+.tu-plan code {
+  overflow-wrap: anywhere;
+}
+.tu-progress-small {
+  height: 6px;
+}
+.tu-progress-indeterminate span {
+  width: 40%;
+  animation: tu-progress-slide 1.2s ease-in-out infinite alternate;
+}
+@keyframes tu-progress-slide {
+  from {
+    transform: translateX(-60%);
+  }
+  to {
+    transform: translateX(210%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tu-progress-indeterminate span {
+    animation: none;
+    width: 100%;
+    opacity: 0.5;
+  }
+  .tu-progress span {
+    transition: none;
+  }
+}
+.tu-items {
+  list-style: none;
+  padding-left: 0;
+  margin: 6px 0;
+  display: grid;
+  gap: 8px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+.tu-items li {
+  display: grid;
+  gap: 5px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--panel);
+}
+.tu-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  justify-content: space-between;
+  color: var(--text);
+}
+.tu-item-head span {
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: capitalize;
+}
+.tu-items small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.tu-items .tu-item-error {
+  color: var(--danger);
+}
+.tu-history {
+  list-style: none;
+  padding-left: 0;
+  display: grid;
+  gap: 8px;
+}
+.tu-history li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.tu-history button {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+.tu-history button[aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+/* Game detail dialog TU section polish. */
+.tu-detail {
+  display: grid;
+  gap: 10px;
+  padding-top: 6px;
+  min-width: 0;
+}
+.tu-detail h3 {
+  margin: 10px 0 0;
+}
+.tu-detail .tu-scroll,
+.tu-browser .tu-scroll {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.tu-detail .tu-local ul {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  padding-left: 0;
+}
+.tu-detail .tu-local li {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: var(--panel);
+}
+.tu-detail .tu-actions {
+  align-items: center;
+}

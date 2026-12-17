@@ -1,5 +1,32 @@
 # GODsend 360 Enhanced development guide
 
+## Phase 5B.1 Bulk title-update downloads (backend, version 0.6.1 preview)
+
+Phase 5B.1 builds on the Phase 5B Title Update Manager below without a
+schema change. Bulk downloads go through a dry-run plan
+(`POST /title-updates/download-plan`): mode `latest-compatible` picks
+the highest TU number per distinct base edition (media ID + base
+version), `all-compatible` picks every missing compatible update;
+scope is `selected` (explicit catalog titles, at most 10000) or `all`.
+Already downloaded, already local (catalog update with the same
+media + TU number or ContentID), duplicate-content, unknown and
+incompatible candidates are skipped and counted; unknown/incompatible
+updates are never selected in bulk flows. The plan carries a SHA-256
+hash over mode, scope, scoped titles and chosen updates; confirming
+recomputes the plan and refuses with `plan_changed` if anything
+changed, so the operator downloads exactly what was previewed.
+`POST /title-updates/retry-failed-downloads` retries every failed
+update that is currently compatible with an enabled provider.
+Jobs report percent (indeterminate `-1` for unknown-size downloads),
+ETA seconds and unknown-size item counts; job items carry the game
+name, TU number, provider, filename and a human error message.
+The `autoDownloadCompatible` setting (off by default) stages the
+latest missing compatible update for successfully checked titles
+after a check job finishes; it silently skips when downloads are
+unavailable, providers are disabled, another job is active or the
+engine is closing. Staging remains `/downloads` only; nothing is
+installed or activated and the library stays read-only.
+
 ## Phase 5B Title Update Manager (backend, version 0.6.0 preview)
 
 The Title Update Manager discovers updates for catalog titles, stages

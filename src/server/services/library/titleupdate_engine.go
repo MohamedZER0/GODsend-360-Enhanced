@@ -180,7 +180,7 @@ func (e *TitleUpdateEngine) createJob(ctx context.Context, kind string, items []
 // StartCheck starts a sequential check job for explicit titles or every
 // visible title with a Title ID. Providers must be enabled (opt-in).
 func (e *TitleUpdateEngine) StartCheck(ctx context.Context, titleIDs []string, all bool) (TitleUpdateJob, error) {
-	if all == (len(titleIDs) > 0) || len(titleIDs) > 500 {
+	if all == (len(titleIDs) > 0) || len(titleIDs) > 10000 {
 		return TitleUpdateJob{}, ErrTUInvalid
 	}
 	providers, err := e.providers(ctx)
@@ -312,6 +312,478 @@ func (e *TitleUpdateEngine) StartDownload(ctx context.Context, updateIDs []int64
 	}
 	e.launch(job, providers)
 	return job, nil
+}
+
+// ---- Bulk download plan (Phase 5B.1) ---------------------------------------
+//
+// A plan is a dry run: it selects missing compatible updates only.
+// Unknown and incompatible updates are never selected (no override in
+// bulk flows), already downloaded/local/duplicate content is skipped,
+// and confirming a plan only stages downloads under /downloads. It
+// never installs or activates an update.
+
+const tuPlanDestination = "/downloads/title-updates"
+
+// PlanDownload computes a bulk download plan. Mode is
+// latest-compatible (highest TU number per distinct base edition:
+// media ID + base version) or all-compatible (every missing
+// compatible update). Scope is selected (titleIDs required, each in
+// the visible catalog, at most 10000) or all (every catalog title;
+// titleIDs ignored).
+func (e *TitleUpdateEngine) PlanDownload(ctx context.Context, mode, scope string, titleIDs []string) (TitleUpdatePlan, error) {
+	if mode != "latest-compatible" && mode != "all-compatible" {
+		return TitleUpdatePlan{}, ErrTUInvalid
+	}
+	if scope != "selected" && scope != "all" {
+		return TitleUpdatePlan{}, ErrTUInvalid
+	}
+	titles, order, err := e.idx.tuCatalog(ctx)
+	if err != nil {
+		return TitleUpdatePlan{}, err
+	}
+	var scoped []string
+	if scope == "all" {
+		scoped = append(scoped, order...)
+		slices.Sort(scoped)
+	} else {
+		if len(titleIDs) == 0 || len(titleIDs) > 10000 {
+			return TitleUpdatePlan{}, ErrTUInvalid
+		}
+		seen := map[string]bool{}
+		for _, raw := range titleIDs {
+			id := strings.ToUpper(strings.TrimSpace(raw))
+			if !validTitleID(id) {
+				return TitleUpdatePlan{}, ErrTUInvalid
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			if _, ok := titles[id]; !ok {
+				return TitleUpdatePlan{}, ErrTUTitle
+			}
+			scoped = append(scoped, id)
+		}
+		slices.Sort(scoped)
+	}
+	updates, err := e.idx.allTitleUpdates(ctx)
+	if err != nil {
+		return TitleUpdatePlan{}, err
+	}
+	inScope := make(map[string]bool, len(scoped))
+	for _, id := range scoped {
+		inScope[id] = true
+	}
+	// Content already staged anywhere: a candidate with the same
+	// ContentID is a duplicate, never downloaded again.
+	downloadedContent := map[string]int64{}
+	byTitle := map[string][]TitleUpdate{}
+	for _, u := range updates {
+		if u.Status == "downloaded" && u.ContentID != "" {
+			if _, ok := downloadedContent[u.ContentID]; !ok {
+				downloadedContent[u.ContentID] = u.ID
+			}
+		}
+		if inScope[u.TitleID] {
+			byTitle[u.TitleID] = append(byTitle[u.TitleID], u)
+		}
+	}
+
+	plan := TitleUpdatePlan{
+		Mode: mode, Scope: scope, Games: []TitleUpdatePlanGame{},
+		Destination: tuPlanDestination,
+	}
+	var chosen []TitleUpdate
+	for _, titleID := range scoped {
+		d := titles[titleID]
+		// Distinct base editions (media + base version); discs of one
+		// edition share a group.
+		editions := map[string]Item{}
+		for _, base := range d.bases {
+			key := base.MediaID + "|" + strconv.FormatUint(uint64(base.Version), 10)
+			if _, ok := editions[key]; !ok {
+				editions[key] = base
+			}
+		}
+		var pool []TitleUpdate // compatible and missing
+		for _, u := range byTitle[titleID] {
+			switch {
+			case u.Status == "downloaded" || u.Status == "duplicate":
+				plan.Skipped.AlreadyDownloaded++
+				continue
+			case u.Status == "downloading":
+				plan.Skipped.Duplicate++
+				continue
+			case u.ContentID != "" && downloadedContent[u.ContentID] != 0 &&
+				downloadedContent[u.ContentID] != u.ID:
+				plan.Skipped.Duplicate++
+				continue
+			case tuAlreadyLocal(d.locals, u):
+				plan.Skipped.AlreadyLocal++
+				continue
+			}
+			switch status, _ := candidateCompatibility(d.bases, u); status {
+			case "compatible":
+				pool = append(pool, u)
+			case "unknown":
+				plan.Skipped.Unknown++
+			default:
+				plan.Skipped.Incompatible++
+			}
+		}
+		if len(pool) == 0 {
+			plan.Skipped.NoCompatible++
+			continue
+		}
+		if mode == "all-compatible" {
+			chosen = append(chosen, pool...)
+			continue
+		}
+		// Latest per edition group the candidate is compatible with.
+		// Compatibility pins media + base version, so each candidate
+		// belongs to exactly one edition group in practice.
+		best := map[string]TitleUpdate{}
+		for _, u := range pool {
+			for key, base := range editions {
+				if status, _ := candidateVsBase(base, u); status != "compatible" {
+					continue
+				}
+				if current, ok := best[key]; !ok || tuPlanPreferred(u, current) {
+					best[key] = u
+				}
+			}
+		}
+		for _, u := range best {
+			chosen = append(chosen, u)
+		}
+	}
+
+	// Dedupe by update ID, then by ContentID preferring the
+	// xboxunity provider, then a known size, then the lower ID.
+	slices.SortFunc(chosen, func(a, b TitleUpdate) int {
+		if a.ID != b.ID {
+			return int(a.ID - b.ID)
+		}
+		return 0
+	})
+	seenID := map[int64]bool{}
+	byContent := map[string]int{} // contentID -> index in deduped
+	deduped := []TitleUpdate{}
+	for _, u := range chosen {
+		if seenID[u.ID] {
+			continue
+		}
+		seenID[u.ID] = true
+		if u.ContentID != "" {
+			if idx, ok := byContent[u.ContentID]; ok {
+				plan.Skipped.Duplicate++
+				if tuProviderPreferred(u, deduped[idx]) {
+					deduped[idx] = u
+				}
+				continue
+			}
+			byContent[u.ContentID] = len(deduped)
+		}
+		deduped = append(deduped, u)
+	}
+	chosen = deduped
+
+	gamesByTitle := map[string]*TitleUpdatePlanGame{}
+	for _, u := range chosen {
+		u.Compatibility, u.CompatibilityReason = candidateCompatibility(titles[u.TitleID].bases, u)
+		game := gamesByTitle[u.TitleID]
+		if game == nil {
+			game = &TitleUpdatePlanGame{TitleID: u.TitleID, Name: titles[u.TitleID].name,
+				Updates: []TitleUpdate{}}
+			gamesByTitle[u.TitleID] = game
+		}
+		game.Updates = append(game.Updates, u)
+		plan.UpdateCount++
+		plan.TotalBytes += u.Size
+		if u.Size == 0 {
+			plan.UnknownSizeCount++
+		}
+	}
+	for _, game := range gamesByTitle {
+		slices.SortFunc(game.Updates, func(a, b TitleUpdate) int {
+			if a.TUNumber != b.TUNumber {
+				return int(a.TUNumber) - int(b.TUNumber)
+			}
+			if a.Provider != b.Provider {
+				return strings.Compare(a.Provider, b.Provider)
+			}
+			return int(a.ID - b.ID)
+		})
+		plan.Games = append(plan.Games, *game)
+	}
+	slices.SortFunc(plan.Games, func(a, b TitleUpdatePlanGame) int {
+		an, bn := strings.ToLower(a.Name), strings.ToLower(b.Name)
+		if an != bn {
+			return strings.Compare(an, bn)
+		}
+		return strings.Compare(a.TitleID, b.TitleID)
+	})
+	plan.GameCount = len(plan.Games)
+
+	hashTitles := scoped
+	if scope == "all" {
+		hashTitles = nil
+	}
+	parts := make([]string, len(chosen))
+	sortedChosen := append([]TitleUpdate{}, chosen...)
+	slices.SortFunc(sortedChosen, func(a, b TitleUpdate) int { return int(a.ID - b.ID) })
+	for i, u := range sortedChosen {
+		parts[i] = fmt.Sprintf("%d:%d:%s", u.ID, u.Size, u.Status)
+	}
+	sum := sha256.Sum256([]byte(mode + "|" + scope + "|" +
+		strings.Join(hashTitles, ",") + "|" + strings.Join(parts, ",")))
+	plan.Hash = fmt.Sprintf("%x", sum)
+	return plan, nil
+}
+
+// tuAlreadyLocal reports whether a catalog (library) update package
+// already provides this update: same media + TU number, or same
+// ContentID. The library itself is only read.
+func tuAlreadyLocal(locals []Item, u TitleUpdate) bool {
+	for _, local := range locals {
+		if u.ContentID != "" && local.ContentID != "" &&
+			strings.EqualFold(local.ContentID, u.ContentID) {
+			return true
+		}
+		if knownID(u.MediaID) && local.MediaID == u.MediaID &&
+			u.TUNumber != 0 && tuNumberOf(local) == u.TUNumber {
+			return true
+		}
+	}
+	return false
+}
+
+// tuPlanPreferred orders latest-mode candidates within one edition:
+// highest TU number, then provider preference.
+func tuPlanPreferred(a, b TitleUpdate) bool {
+	if a.TUNumber != b.TUNumber {
+		return a.TUNumber > b.TUNumber
+	}
+	return tuProviderPreferred(a, b)
+}
+
+// tuProviderPreferred prefers xboxunity, then a known size, then the
+// lower update ID.
+func tuProviderPreferred(a, b TitleUpdate) bool {
+	if (a.Provider == "xboxunity") != (b.Provider == "xboxunity") {
+		return a.Provider == "xboxunity"
+	}
+	if (a.Size > 0) != (b.Size > 0) {
+		return a.Size > 0
+	}
+	return a.ID < b.ID
+}
+
+func (plan TitleUpdatePlan) chosenUpdates() []TitleUpdate {
+	out := []TitleUpdate{}
+	for _, game := range plan.Games {
+		out = append(out, game.Updates...)
+	}
+	return out
+}
+
+// startPlanDownloads validates staging/providers/space like
+// StartDownload and launches one download job for chosen updates.
+// Every chosen provider must currently be enabled.
+func (e *TitleUpdateEngine) startPlanDownloads(ctx context.Context, chosen []TitleUpdate) (TitleUpdateJob, error) {
+	if available, _ := e.DownloadsStatus(); !available {
+		return TitleUpdateJob{}, ErrTUDownloadsUnavailable
+	}
+	providers, err := e.providers(ctx)
+	if err != nil {
+		return TitleUpdateJob{}, err
+	}
+	byName := map[string]bool{}
+	for _, p := range providers {
+		byName[p.Name()] = true
+	}
+	items := make([]TitleUpdateJobItem, 0, len(chosen))
+	var needed int64
+	for _, u := range chosen {
+		if !byName[u.Provider] {
+			return TitleUpdateJob{}, ErrTUProviderDisabled
+		}
+		if u.Size > e.opts.MaxDownloadBytes {
+			return TitleUpdateJob{}, ErrTUInvalid
+		}
+		needed += u.Size
+		items = append(items, TitleUpdateJobItem{
+			ItemKey: strconv.FormatInt(u.ID, 10), TitleID: u.TitleID,
+			UpdateID: u.ID, BytesTotal: u.Size,
+		})
+	}
+	if err := e.checkSpace(needed); err != nil {
+		return TitleUpdateJob{}, err
+	}
+	job, err := e.createJob(ctx, "download", items)
+	if err != nil {
+		return TitleUpdateJob{}, err
+	}
+	e.launch(job, providers)
+	return job, nil
+}
+
+// ConfirmPlan re-computes the plan and, only if its hash still
+// matches the previewed plan, stages the chosen downloads. A changed
+// catalog/provider state yields ErrTUPlanChanged instead of silently
+// downloading a different set.
+func (e *TitleUpdateEngine) ConfirmPlan(ctx context.Context, mode, scope string, titleIDs []string, hash string) (TitleUpdateJob, error) {
+	plan, err := e.PlanDownload(ctx, mode, scope, titleIDs)
+	if err != nil {
+		return TitleUpdateJob{}, err
+	}
+	if hash == "" || hash != plan.Hash {
+		return TitleUpdateJob{}, ErrTUPlanChanged
+	}
+	if plan.UpdateCount == 0 {
+		return TitleUpdateJob{}, ErrTUNothingToDownload
+	}
+	return e.startPlanDownloads(ctx, plan.chosenUpdates())
+}
+
+// RetryFailedDownloads stages every failed update that is currently
+// compatible and whose provider is enabled. Unknown/incompatible
+// failures are excluded, never retried automatically.
+func (e *TitleUpdateEngine) RetryFailedDownloads(ctx context.Context) (TitleUpdateJob, error) {
+	if available, _ := e.DownloadsStatus(); !available {
+		return TitleUpdateJob{}, ErrTUDownloadsUnavailable
+	}
+	providers, err := e.providers(ctx)
+	if err != nil {
+		return TitleUpdateJob{}, err
+	}
+	byName := map[string]bool{}
+	for _, p := range providers {
+		byName[p.Name()] = true
+	}
+	titles, _, err := e.idx.tuCatalog(ctx)
+	if err != nil {
+		return TitleUpdateJob{}, err
+	}
+	updates, err := e.idx.allTitleUpdates(ctx)
+	if err != nil {
+		return TitleUpdateJob{}, err
+	}
+	chosen := []TitleUpdate{}
+	for _, u := range updates {
+		if u.Status != "failed" || !byName[u.Provider] {
+			continue
+		}
+		var bases []Item
+		if d := titles[u.TitleID]; d != nil {
+			bases = d.bases
+		}
+		if status, _ := candidateCompatibility(bases, u); status != "compatible" {
+			continue
+		}
+		chosen = append(chosen, u)
+	}
+	if len(chosen) == 0 {
+		return TitleUpdateJob{}, ErrTUNothingToDownload
+	}
+	slices.SortFunc(chosen, func(a, b TitleUpdate) int {
+		if a.TitleID != b.TitleID {
+			return strings.Compare(a.TitleID, b.TitleID)
+		}
+		if a.TUNumber != b.TUNumber {
+			return int(a.TUNumber) - int(b.TUNumber)
+		}
+		return int(a.ID - b.ID)
+	})
+	// Create the job first so a busy engine leaves the failed state
+	// untouched; reset only once the job exists, before launch.
+	var needed int64
+	items := make([]TitleUpdateJobItem, 0, len(chosen))
+	for _, u := range chosen {
+		if u.Size > e.opts.MaxDownloadBytes {
+			return TitleUpdateJob{}, ErrTUInvalid
+		}
+		needed += u.Size
+		items = append(items, TitleUpdateJobItem{
+			ItemKey: strconv.FormatInt(u.ID, 10), TitleID: u.TitleID,
+			UpdateID: u.ID, BytesTotal: u.Size,
+		})
+	}
+	if err := e.checkSpace(needed); err != nil {
+		return TitleUpdateJob{}, err
+	}
+	job, err := e.createJob(ctx, "download", items)
+	if err != nil {
+		return TitleUpdateJob{}, err
+	}
+	for _, u := range chosen {
+		_, _ = e.idx.db.ExecContext(ctx,
+			"UPDATE title_updates SET status='available',error_kind='' WHERE id=? AND status='failed'", u.ID)
+	}
+	e.launch(job, providers)
+	return job, nil
+}
+
+// maybeAutoDownload implements the opt-in auto-download of missing
+// compatible updates after a check job. It runs in its own goroutine
+// (tracked by e.wg so Close waits for it), waits for the check run to
+// release the active slot, and silently skips when disabled, closing,
+// busy, or when nothing compatible is missing. Only successfully
+// checked titles are in scope; unknown/incompatible updates are
+// never selected because the plan excludes them.
+func (e *TitleUpdateEngine) maybeAutoDownload(job TitleUpdateJob, done chan struct{}) {
+	if job.Kind != "check" {
+		return
+	}
+	ctx := context.Background()
+	final, err := e.idx.tuJob(ctx, job.ID)
+	if err != nil || final.Success == 0 ||
+		(final.Status != "completed" && final.Status != "failed") {
+		return
+	}
+	rows, err := e.idx.db.QueryContext(ctx,
+		"SELECT title_id FROM title_update_job_items WHERE job_id=? AND status='success' ORDER BY rowid", job.ID)
+	if err != nil {
+		return
+	}
+	titleIDs := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return
+		}
+		titleIDs = append(titleIDs, id)
+	}
+	rows.Close()
+	if rows.Err() != nil || len(titleIDs) == 0 {
+		return
+	}
+	// The current run still holds a wg count, so Add is safe even if
+	// Close is already waiting.
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		<-done // active slot released by the check run's cleanup
+		e.mu.Lock()
+		closing := e.closing
+		e.mu.Unlock()
+		if closing {
+			return
+		}
+		settings, err := e.idx.TitleUpdateSettings(ctx)
+		if err != nil || !settings.AutoDownloadCompatible {
+			return
+		}
+		plan, err := e.PlanDownload(ctx, "latest-compatible", "selected", titleIDs)
+		if err != nil || plan.UpdateCount == 0 {
+			return
+		}
+		// Busy, downloads unavailable, provider disabled, plan
+		// changed or insufficient space all skip silently; the
+		// operator can still download explicitly.
+		_, _ = e.ConfirmPlan(ctx, "latest-compatible", "selected", titleIDs, plan.Hash)
+	}()
 }
 
 // ---- Job control -----------------------------------------------------------
@@ -615,6 +1087,7 @@ func (e *TitleUpdateEngine) run(ctx context.Context, job TitleUpdateJob, provide
 		e.finalizeCancelled(context.Background(), job.ID)
 	case "running":
 		e.finishJob(context.Background(), job.ID)
+		e.maybeAutoDownload(job, done)
 	}
 }
 

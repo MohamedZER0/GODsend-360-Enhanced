@@ -1,6 +1,6 @@
-# NAS library management · 0.6.0
+# NAS library management · 0.6.1
 
-The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no console write, installation or conversion routes. Phase 5A/5A.1 adds logical game grouping, metadata corrections, optional disabled-by-default artwork/metadata providers and a persistent batch metadata/artwork job; the library mount stays read-only and artwork caches under `/data`. Phase 5B adds the Title Update Manager: opt-in update checks and explicitly requested downloads staged under a separate writable `/downloads` area. Downloads are staging only; nothing is ever installed or activated on a console. The existing desktop application and Docker image have separate entry points.
+The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no console write, installation or conversion routes. Phase 5A/5A.1 adds logical game grouping, metadata corrections, optional disabled-by-default artwork/metadata providers and a persistent batch metadata/artwork job; the library mount stays read-only and artwork caches under `/data`. Phase 5B adds the Title Update Manager: opt-in update checks and explicitly requested downloads staged under a separate writable `/downloads` area. Phase 5B.1 adds bulk selection with a hash-bound download plan preview, a global retry-failed-downloads action, download progress aggregates (percent/ETA/unknown-size items, enriched job items), and an opt-in auto-download of the latest missing compatible update after a check (off by default; unknown/incompatible updates are never auto-downloaded). Downloads are staging only; nothing is ever installed or activated on a console. The existing desktop application and Docker image have separate entry points.
 
 [Phase 4 vulnerability review](security-report.md)
 
@@ -92,14 +92,17 @@ GET /healthz and GET /readyz are public minimal probes. Readiness returns 503 be
 | POST | /title-updates/titles/{titleId}/check | Start a single-title check job; 202 job |
 | POST | /title-updates/check | Start a check job {titleIds? or all}; 202 job |
 | POST | /title-updates/download | Start a download job {updateIds, confirm?, allowUnknown?}; 202 job |
-| GET | /title-updates/jobs | Title update jobs, newest first |
+| POST | /title-updates/download-plan | Dry-run bulk plan {mode: latest-compatible\|all-compatible, scope: selected\|all, titleIds?}; plan with planHash, counts, totalBytes, skipped reasons, games/updates. Unknown/incompatible never selected |
+| POST | /title-updates/download-plan/confirm | Confirm a previewed plan {mode, scope, titleIds?, planHash}; 202 job, 409 plan_changed/nothing_to_download |
+| POST | /title-updates/retry-failed-downloads | Retry all failed compatible downloads; 202 job, 409 nothing_to_download |
+| GET | /title-updates/jobs | Title update jobs, newest first (percent -1 when indeterminate, etaSeconds -1 when unknown, unknownSizeItems) |
 | GET | /title-updates/jobs/{id} | One job with progress counts and byte/speed totals |
-| GET | /title-updates/jobs/{id}/items | Per-title/per-update job items |
+| GET | /title-updates/jobs/{id}/items | Per-title/per-update job items with name, tuNumber, provider, filename, errorMessage |
 | POST | /title-updates/jobs/{id}/pause\|resume\|cancel\|retry-failed | Control a title update job; 202 job |
 | POST | /title-updates/updates/{id}/verify | Rehash and header-check a staged download |
 | GET | /title-updates/imports | Files waiting in /downloads/imports and availability |
 | POST | /title-updates/import | Import one file by basename into staging; 201 update |
-| GET/POST | /title-updates/settings | XboxUnity/Internet Archive opt-ins, archive allowlist, downloads availability, XboxUnity provider state |
+| GET/POST | /title-updates/settings | XboxUnity/Internet Archive opt-ins, archive allowlist, autoDownloadCompatible opt-in (default off), downloads availability, XboxUnity provider state |
 | GET | /providers | Provider settings without secrets, provider health, plus artwork cache usage/limit |
 | POST | /providers/{name} | Save provider enablement/config (RomM: allowExternalArtwork opt-in; Xbox CDN: allowLegacyHttpArtwork opt-in, default off); secret is write-only |
 | POST | /providers/{name}/test | Test an enabled provider connection |
