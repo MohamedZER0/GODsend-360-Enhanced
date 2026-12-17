@@ -20,7 +20,7 @@ import (
 	"godsend/services/library"
 )
 
-const Version = "0.6.1"
+const Version = "0.7.0"
 
 type event struct {
 	At     time.Time `json:"at"`
@@ -35,6 +35,7 @@ type Server struct {
 	jobs         *jobs
 	batch        *library.BatchEngine
 	tu           *library.TitleUpdateEngine
+	conversion   *library.ConversionEngine
 	mu           sync.Mutex
 	events       []event
 }
@@ -64,6 +65,11 @@ func decode(w http.ResponseWriter, r *http.Request, value any) bool {
 type Options struct {
 	Console      *Console
 	DownloadsDir string
+	// WorkspaceDir/OutputDir are the conversion areas; empty means
+	// /workspace and /output. Absent or unwritable areas disable
+	// conversion while everything else works.
+	WorkspaceDir string
+	OutputDir    string
 }
 
 func New(idx *library.Index, auth *Auth, origin string, assets fs.FS, console ...*Console) (*Server, error) {
@@ -103,13 +109,29 @@ func NewWithOptions(idx *library.Index, auth *Auth, origin string, assets fs.FS,
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{auth: auth, origin: origin, host: u.Host, assets: assets, jobs: j, batch: batch, tu: tu}
+	workspaceDir := opts.WorkspaceDir
+	if workspaceDir == "" {
+		workspaceDir = "/workspace"
+	}
+	outputDir := opts.OutputDir
+	if outputDir == "" {
+		outputDir = "/output"
+	}
+	conversion, err := library.NewConversionEngine(idx, resolveCompressatorium(idx),
+		library.ConversionEngineOptions{
+			WorkspaceDir: workspaceDir, OutputDir: outputDir, DownloadsDir: downloadsDir,
+		})
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{auth: auth, origin: origin, host: u.Host, assets: assets, jobs: j, batch: batch, tu: tu, conversion: conversion}
 	mux := http.NewServeMux()
 	auth.Register(mux)
 	j.register(mux)
 	registerCatalog(mux, idx)
 	registerBatch(mux, idx, batch)
 	registerTitleUpdates(mux, idx, tu)
+	registerConversion(mux, idx, conversion)
 	if opts.Console != nil {
 		opts.Console.register(mux, idx, j)
 	}
@@ -153,7 +175,7 @@ func NewWithOptions(idx *library.Index, auth *Auth, origin string, assets fs.FS,
 	s.api = auth.Protect(mux)
 	return s, nil
 }
-func (s *Server) Close() { s.jobs.close(); s.batch.Close(); s.tu.Close() }
+func (s *Server) Close() { s.jobs.close(); s.batch.Close(); s.tu.Close(); s.conversion.Close() }
 
 // No client-controlled path, header, query or error text in the event stream.
 type result struct {
