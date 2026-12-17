@@ -110,7 +110,7 @@ func TestMigration(t *testing.T) {
 	putFixture(t, root, "a", []byte{1})
 	x := openFixture(t, data, root)
 	mustScan(t, x, Options{})
-	if _, err := x.db.Exec("DROP TABLE artwork; DROP TABLE app_settings; DROP TABLE provider_config; DROP TABLE package_metadata; DROP TABLE title_metadata; DROP TABLE scan_jobs; DROP TABLE scans; DROP INDEX by_validation; PRAGMA user_version=1"); err != nil {
+	if _, err := x.db.Exec("DROP TABLE metadata_job_items; DROP TABLE metadata_jobs; DROP TABLE artwork; DROP TABLE app_settings; DROP TABLE provider_config; DROP TABLE package_metadata; DROP TABLE title_metadata; DROP TABLE scan_jobs; DROP TABLE scans; DROP INDEX by_validation; PRAGMA user_version=1"); err != nil {
 		t.Fatal(err)
 	}
 	x.Close()

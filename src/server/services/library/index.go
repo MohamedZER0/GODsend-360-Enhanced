@@ -142,6 +142,15 @@ var migrations = []string{
  CREATE TABLE artwork(id INTEGER PRIMARY KEY,title_id TEXT NOT NULL,kind TEXT NOT NULL,provider TEXT NOT NULL DEFAULT '',provider_ref TEXT NOT NULL DEFAULT '',content_type TEXT NOT NULL,size INTEGER NOT NULL,sha256 TEXT NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,file_name TEXT NOT NULL,selected INTEGER NOT NULL DEFAULT 0,created_ms INTEGER NOT NULL,fetched_ms INTEGER NOT NULL,UNIQUE(title_id,kind,sha256));
  CREATE INDEX artwork_title ON artwork(title_id,kind,selected);
  CREATE INDEX artwork_age ON artwork(created_ms);`,
+	// Phase 5A.1: persistent metadata/artwork batch jobs. One row per job
+	// plus one row per unique title (never per disc/package). Only
+	// sanitized error kinds are stored, never raw provider errors, URLs or
+	// credentials. Batch settings live in app_settings (schema 4).
+	`CREATE TABLE metadata_jobs(id INTEGER PRIMARY KEY,mode TEXT NOT NULL,status TEXT NOT NULL,force INTEGER NOT NULL DEFAULT 0,trigger_source TEXT NOT NULL DEFAULT 'manual',concurrency INTEGER NOT NULL DEFAULT 2,total INTEGER NOT NULL DEFAULT 0,created_ms INTEGER NOT NULL,started_ms INTEGER NOT NULL DEFAULT 0,finished_ms INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '');
+ CREATE UNIQUE INDEX one_active_metadata_job ON metadata_jobs((1)) WHERE status IN ('running','paused');
+ CREATE INDEX metadata_job_history ON metadata_jobs(status,id);
+ CREATE TABLE metadata_job_items(job_id INTEGER NOT NULL,title_id TEXT NOT NULL,name TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending',metadata_ok INTEGER NOT NULL DEFAULT 0,artwork_ok INTEGER NOT NULL DEFAULT 0,artwork_stored INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,error_kind TEXT NOT NULL DEFAULT '',provider TEXT NOT NULL DEFAULT '',updated_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(job_id,title_id));
+ CREATE INDEX metadata_job_items_status ON metadata_job_items(job_id,status,title_id);`,
 }
 
 func (x *Index) migrate() error {

@@ -1,6 +1,6 @@
 module godsend
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/anacrolix/torrent v1.61.0
@@ -9,6 +9,8 @@ require (
 	github.com/ncruces/go-sqlite3 v0.28.0
 	github.com/nwaples/rardecode v1.1.3
 )
+
+require golang.org/x/image v0.49.0
 
 require (
 	github.com/anacrolix/generics v0.1.1-0.20251125230353-15d98d46693b // indirect
@@ -36,7 +38,7 @@ require (
 	go4.org v0.0.0-20200411211856-f5505b9728dd // indirect
 	golang.org/x/crypto v0.59.0
 	golang.org/x/exp v0.0.0-20251113190631-e25ba8c21ef6 // indirect
-	golang.org/x/sys v0.50.0
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/sys v0.51.0
+	golang.org/x/text v0.45.0 // indirect
 	lukechampine.com/blake3 v1.1.6 // indirect
 )

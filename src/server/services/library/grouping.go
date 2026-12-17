@@ -104,6 +104,25 @@ type GroupFilter struct {
 	Desc   bool
 	Limit  int
 	Offset int
+	// Collection restricts Games mode to one Packages-mode collection:
+	// "" or "all" (every base kind), or a single base kind "god", "iso",
+	// "xex" or "xbla" (case-insensitive; "games" is accepted as "all").
+	// A group appears only through base packages of that kind, and its
+	// discs, size and disc counts describe those packages only, mirroring
+	// Packages mode. Related content (DLC, updates) stays title-level.
+	Collection string
+}
+
+// NormalizeCollection validates a collection filter value and returns its
+// canonical form: "all", "god", "iso", "xex" or "xbla".
+func NormalizeCollection(value string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "all", "games":
+		return "all", true
+	case "god", "iso", "xex", "xbla":
+		return strings.ToLower(strings.TrimSpace(value)), true
+	}
+	return "", false
 }
 
 type GroupPage struct {
@@ -309,7 +328,21 @@ func (i *Index) BrowseGroups(ctx context.Context, f GroupFilter) (GroupPage, err
 	default:
 		return GroupPage{}, fmt.Errorf("library: invalid sort key")
 	}
+	collection, ok := NormalizeCollection(f.Collection)
+	if !ok {
+		return GroupPage{}, fmt.Errorf("library: invalid collection")
+	}
 	items, err := i.visibleItems(ctx)
+	if err == nil && collection != "all" {
+		// Filter base packages before grouping so a title whose only base
+		// packages belong to another collection (e.g. XBLA in the GOD
+		// collection) produces no card, and mixed-kind editions show only
+		// this collection's discs. Related packages are kept so DLC/update
+		// counts remain title-level, exactly as in the unfiltered view.
+		items = slices.DeleteFunc(items, func(it Item) bool {
+			return baseKind(it.Kind) && it.Kind != collection
+		})
+	}
 	if err != nil {
 		return GroupPage{}, err
 	}

@@ -3,12 +3,12 @@ package metadata
 import (
 	"context"
 	"crypto/tls"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,7 +28,14 @@ type Fetcher struct {
 	AllowedHosts []string
 	AllowPrivate bool
 	AllowHTTP    bool // LAN providers and tests only
-	Timeout      time.Duration
+	// AllowHTTPHosts lists exact hosts that may be contacted over plain
+	// HTTP even when AllowHTTP is false. This exists for legacy artwork
+	// hosts that serve no TLS at all (download.xbox.com answers port 443
+	// with plain HTTP). Host allowlisting, public-address pinning and
+	// the default-port rule still apply, and no credentials are ever
+	// sent to such hosts by the providers.
+	AllowHTTPHosts []string
+	Timeout        time.Duration
 	// LookupIP and Dial are seams for tests with synthetic servers.
 	LookupIP func(ctx context.Context, host string) ([]netip.Addr, error)
 	Dial     func(ctx context.Context, network, address string) (net.Conn, error)
@@ -49,6 +56,18 @@ func (f *Fetcher) hostAllowed(host string) bool {
 	return false
 }
 
+func (f *Fetcher) httpAllowed(host string) bool {
+	if f.AllowHTTP {
+		return true
+	}
+	for _, allowed := range f.AllowHTTPHosts {
+		if strings.EqualFold(host, allowed) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *Fetcher) validateURL(u *url.URL) error {
 	if u.User != nil || u.Hostname() == "" {
 		return ErrUntrusted
@@ -56,7 +75,7 @@ func (f *Fetcher) validateURL(u *url.URL) error {
 	switch u.Scheme {
 	case "https":
 	case "http":
-		if !f.AllowHTTP {
+		if !f.httpAllowed(u.Hostname()) {
 			return ErrUntrusted
 		}
 	default:
@@ -66,7 +85,12 @@ func (f *Fetcher) validateURL(u *url.URL) error {
 		return ErrUntrusted
 	}
 	if !f.AllowPrivate {
-		if port := u.Port(); port != "" && port != "443" {
+		// Public providers only ever use the scheme's default port.
+		want := "443"
+		if u.Scheme == "http" {
+			want = "80"
+		}
+		if port := u.Port(); port != "" && port != want {
 			return ErrUntrusted
 		}
 	}
@@ -97,7 +121,7 @@ func (f *Fetcher) resolve(ctx context.Context, host string) ([]netip.Addr, error
 		var err error
 		addrs, err = lookup(ctx, host)
 		if err != nil || len(addrs) == 0 {
-			return nil, ErrUpstream
+			return nil, &ProviderError{Kind: KindUnavailable, Detail: "dns lookup failed for " + host}
 		}
 	}
 	for _, ip := range addrs {
@@ -197,6 +221,13 @@ func (f *Fetcher) fetchOnce(ctx context.Context, u *url.URL, headers http.Header
 	if err != nil {
 		return nil, "", "", ErrUntrusted
 	}
+	// Plain-HTTP legacy hosts never receive credentials, even if a
+	// caller mistakenly attached them.
+	if u.Scheme == "http" && !f.AllowHTTP {
+		headers = headers.Clone()
+		headers.Del("Authorization")
+		headers.Del("Cookie")
+	}
 	req.Header.Set("User-Agent", userAgent)
 	for k, values := range headers {
 		for _, v := range values {
@@ -205,7 +236,7 @@ func (f *Fetcher) fetchOnce(ctx context.Context, u *url.URL, headers http.Header
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("%w: %s", ErrUpstream, u.Hostname())
+		return nil, "", "", &ProviderError{Kind: KindUnavailable, Detail: "request to " + u.Hostname() + " failed"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
@@ -216,18 +247,35 @@ func (f *Fetcher) fetchOnce(ctx context.Context, u *url.URL, headers http.Header
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil, "", location, nil
 	}
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, "", "", ErrNotFound
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", "", fmt.Errorf("%w: %s returned %d", ErrUpstream, u.Hostname(), resp.StatusCode)
+		return nil, "", "", statusError(u.Hostname(), resp)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, "", "", ErrUpstream
+		return nil, "", "", &ProviderError{Kind: KindUnavailable, Detail: "reading response from " + u.Hostname() + " failed"}
 	}
 	if int64(len(body)) > maxBytes {
-		return nil, "", "", ErrMalformed
+		return nil, "", "", &ProviderError{Kind: KindMalformed, Detail: "response from " + u.Hostname() + " exceeds size limit"}
 	}
 	return body, resp.Header.Get("Content-Type"), "", nil
+}
+
+// statusError maps an HTTP status to a typed provider error:
+// 404 is a definitive "not there", 401/403 is an auth failure, and
+// 429/5xx/other statuses are transient unavailability. The distinction
+// matters: a missing cover must not mark a provider down, and an auth
+// failure must not be retried as if it were a network blip.
+func statusError(host string, resp *http.Response) error {
+	kind := KindUnavailable
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		kind = KindNotFound
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		kind = KindAuth
+	}
+	err := &ProviderError{Kind: kind, Status: resp.StatusCode, Detail: host}
+	if secs, convErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); convErr == nil && secs > 0 {
+		err.RetryAfter = time.Duration(secs) * time.Second
+	}
+	return err
 }

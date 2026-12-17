@@ -2,6 +2,7 @@
 package nas
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -19,7 +20,7 @@ import (
 	"godsend/services/library"
 )
 
-const Version = "0.5.0"
+const Version = "0.5.1"
 
 type event struct {
 	At     time.Time `json:"at"`
@@ -32,6 +33,7 @@ type Server struct {
 	assets       fs.FS
 	api          http.Handler
 	jobs         *jobs
+	batch        *library.BatchEngine
 	mu           sync.Mutex
 	events       []event
 }
@@ -67,11 +69,20 @@ func New(idx *library.Index, auth *Auth, origin string, assets fs.FS, console ..
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{auth: auth, origin: origin, host: u.Host, assets: assets, jobs: j}
+	// Batch engine construction reconciles jobs a previous process left
+	// running to interrupted/resumable.
+	batch, err := library.NewBatchEngine(idx, resolveBatchProviders(idx), library.BatchEngineOptions{})
+	if err != nil {
+		return nil, err
+	}
+	// Opt-in auto-retrieve-missing after scans (setting default off).
+	j.worker.SetScanCompleteHook(func() { batch.MaybeAutoRetrieve(context.Background()) })
+	s := &Server{auth: auth, origin: origin, host: u.Host, assets: assets, jobs: j, batch: batch}
 	mux := http.NewServeMux()
 	auth.Register(mux)
 	j.register(mux)
 	registerCatalog(mux, idx)
+	registerBatch(mux, idx, batch)
 	if len(console) > 0 {
 		console[0].register(mux, idx, j)
 	}
@@ -115,7 +126,7 @@ func New(idx *library.Index, auth *Auth, origin string, assets fs.FS, console ..
 	s.api = auth.Protect(mux)
 	return s, nil
 }
-func (s *Server) Close() { s.jobs.close() }
+func (s *Server) Close() { s.jobs.close(); s.batch.Close() }
 
 // No client-controlled path, header, query or error text in the event stream.
 type result struct {

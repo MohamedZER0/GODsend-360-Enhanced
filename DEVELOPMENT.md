@@ -1,5 +1,61 @@
 # GODsend 360 Enhanced development guide
 
+## Phase 5A.1 provider fixes and batch artwork retrieval
+
+Real-world TrueNAS testing of 5A found three provider failures, diagnosed
+against live endpoints on 2026-12-17 with Title IDs 5345080E, 415608C3 and
+57520828 (read-only; sanitized fixtures in tests, no live bodies committed):
+
+- **XboxUnity** `malformed_response`: cover rows carry `rating` as a string
+  or null and artwork URLs as plain HTTP on `assets.xboxunity.net`; the same
+  paths serve JPEG over HTTPS. Parsing now accepts string/number/null
+  ratings and hex/decimal/numeric Title IDs, upgrades artwork URLs to HTTPS
+  only for trusted XboxUnity hosts, and returns partial results instead of
+  discarding covers when the title lookup fails (or vice versa). The service
+  is slow (~11 s/request observed); batch concurrency/timeouts account for it.
+- **Xbox CDN** `provider_unavailable`: the queried catalog host dropped
+  HTTPS. The frozen legacy catalog at `catalog.xboxlive.com` still answers
+  (Atom feed, decimal `live:titleId`, relationship type 33 is box art), and
+  predictable `download.xbox.com` box-art paths still serve images, but that
+  host is HTTP-only and the direct CoverArt endpoint is discontinued (404).
+  Direct cover retrieval is independent of the catalog request; missing
+  titles, unavailable service, malformed responses and network failures are
+  distinguished; failure backoff (1m-30m) and provider health reporting mark
+  the provider as legacy. Plain-HTTP artwork is a separate operator opt-in,
+  "Allow legacy HTTP artwork" (`allowLegacyHttpArtwork`, persisted per
+  provider, off by default): with it off, Xbox CDN returns HTTPS catalog
+  metadata only, HTTP artwork candidates are dropped with a
+  `legacy_http_artwork_disabled` warning and a blocked cover fetch reports a
+  typed `provider_disabled` error naming the setting. With it on, plain HTTP
+  is permitted for the exact `download.xbox.com` host only, with host
+  allowlist, public-IP pinning, default-port rule, redirect revalidation,
+  no credentials over HTTP, and bounded JPEG/PNG re-encoding in the cache.
+  Existing Xbox CDN users must enable the opt-in to keep fetching covers.
+- **RomM** covers not cached: search is now restricted to the resolved
+  Xbox 360 platform, local `path_cover_large`/`path_cover_small` artwork is
+  fetched authenticated (subpath-aware, login-page responses detected),
+  WebP covers (lossy/lossless/alpha stills, via `golang.org/x/image/webp`)
+  are decoded and re-encoded to JPEG/PNG in the cache; only
+  animated/malformed WebP falls back to its PNG/JPEG sibling, then reports
+  `unsupported_media` rather than silent success. An explicit opt-in
+  external-artwork fallback may fetch the third-party URL RomM reports,
+  never with RomM credentials. Metadata-only outcomes are partial, never
+  complete success.
+
+A persistent batch metadata/artwork job (schema 5 `metadata_jobs` /
+`metadata_job_items`, foundation for the Phase 5D unified queue) processes
+each unique title once in modes all / missing-covers / metadata-only /
+artwork-only / selected, with progress counts, pause/cancel/retry-failed,
+restart reconciliation, configurable provider priority, conservative
+concurrency (default 2), rate limiting and retry backoff. Optional
+auto-retrieve of missing covers after scans is opt-in and off by default.
+Manually imported/selected artwork is never overwritten by provider refresh.
+
+Games mode respects collection filters (`collection=all|god|iso|xex|xbla`);
+base packages are filtered before grouping, so XBLA titles no longer appear
+in the GOD collection. Covers render in a portrait area with
+`object-fit: contain`.
+
 ## Phase 5A artwork, metadata and logical grouping
 
 The library presents two modes over the same physical packages: **Games**
@@ -21,7 +77,7 @@ import, placeholder fallback) are **disabled by default** and only run on
 explicit per-title refresh or connection test. Provider traffic uses
 per-provider host allowlists, validated DNS destinations, redirect
 revalidation and credential stripping across hosts. Downloaded artwork is
-validated and re-encoded (JPEG/PNG only), cached content-addressed under
+validated and re-encoded (JPEG/PNG/WebP input, stored as JPEG/PNG), cached content-addressed under
 `/data/library-index/artwork` with a configurable size limit, and served
 locally to authenticated browsers; browsers never contact providers.
 Provider secrets are stored only in the private catalog, sent only as
@@ -39,7 +95,7 @@ The first milestone is **offline inventory**. The scanner runs independently of 
 
 ## Try the scanner
 
-From the repository root with Go 1.26 or newer, run against a disposable synthetic directory. Keep paths and output private. The example uses an empty ISO placeholder to exercise discovery.
+From the repository root with Go 1.26.12 or newer, run against a disposable synthetic directory. Keep paths and output private. The example uses an empty ISO placeholder to exercise discovery.
 
 ```sh
 cd src/server
@@ -85,6 +141,7 @@ Supply a trusted, private, persistent application directory such as `/data` on a
 | 1 | `catalog` binds the singleton to an absolute root, Unix device/inode and generation. `packages` stores an integer ID, unique slash-relative path, kind, title_id, format, validation, name, logical size, duplicate and missing flags, and the complete Item JSON in body. Indexes support title and kind lookups by presence. |
 | 2 | `scans` stores the successful report JSON keyed by generation. A presence/validation index supports reports. |
 | 3 | scan_jobs records progress and terminal outcomes. A partial unique index limits running jobs. |
+| 5 | Phase 5A.1 batch jobs: `metadata_jobs` and `metadata_job_items` with a partial unique index allowing one active job. Settings reuse `app_settings`. |
 | 4 | Phase 5A overlays: `title_metadata` (canonical/user titles and provider provenance), `package_metadata`, `provider_config`, `app_settings` and `artwork` cache index. Scanned package rows are never rewritten by corrections. |
 
 On opening `library-index/catalog.sqlite`, the driver applies pending SQL in order and advances `PRAGMA user_version` within one transaction. It refuses newer schemas or a different root. Add future migrations at the end of the list, preserve old fixtures and test upgrades. Back up the closed database before upgrades. Downgrades require restoring the matching backup. The index contains private paths and metadata in plaintext. On Linux the catalog requires an owner-only directory (0700) and enforces 0600 on the database, rollback journal and WAL/SHM sidecars. Keep application data and its parent under trusted control. Protect backups.
