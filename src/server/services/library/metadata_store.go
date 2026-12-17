@@ -233,6 +233,18 @@ type ProviderConfig struct {
 	Username  string
 	Secret    string
 	UpdatedMS int64
+	// AllowExternalArtwork is an explicit opt-in (RomM): when local artwork
+	// is missing, the provider may reference third-party artwork URLs.
+	// Credentials are never sent to those hosts. Stored in app_settings so
+	// no schema change is needed; default off.
+	AllowExternalArtwork bool
+}
+
+func (i *Index) externalArtworkSetting(ctx context.Context, name string) bool {
+	var v string
+	err := i.db.QueryRowContext(ctx,
+		"SELECT value FROM app_settings WHERE key=?", "provider_external_artwork:"+name).Scan(&v)
+	return err == nil && v == "1"
 }
 
 var providerName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
@@ -252,7 +264,13 @@ func (i *Index) ProviderConfigs(ctx context.Context) ([]ProviderConfig, error) {
 		}
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for idx := range out {
+		out[idx].AllowExternalArtwork = i.externalArtworkSetting(ctx, out[idx].Name)
+	}
+	return out, nil
 }
 
 func (i *Index) ProviderConfig(ctx context.Context, name string) (ProviderConfig, bool, error) {
@@ -263,6 +281,9 @@ func (i *Index) ProviderConfig(ctx context.Context, name string) (ProviderConfig
 	if errors.Is(err, sql.ErrNoRows) {
 		return ProviderConfig{Name: name}, false, nil
 	}
+	if err == nil {
+		c.AllowExternalArtwork = i.externalArtworkSetting(ctx, name)
+	}
 	return c, err == nil, err
 }
 
@@ -270,10 +291,19 @@ func (i *Index) SetProviderConfig(ctx context.Context, c ProviderConfig) error {
 	if !providerName.MatchString(c.Name) || len(c.BaseURL) > 512 || len(c.Username) > 256 || len(c.Secret) > 1024 {
 		return errors.New("library: invalid provider configuration")
 	}
-	_, err := i.db.ExecContext(ctx, `INSERT INTO provider_config(name,enabled,base_url,username,secret,updated_ms)
+	if _, err := i.db.ExecContext(ctx, `INSERT INTO provider_config(name,enabled,base_url,username,secret,updated_ms)
 	 VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled,base_url=excluded.base_url,
 	 username=excluded.username,secret=excluded.secret,updated_ms=excluded.updated_ms`,
-		c.Name, c.Enabled, c.BaseURL, c.Username, c.Secret, time.Now().UnixMilli())
+		c.Name, c.Enabled, c.BaseURL, c.Username, c.Secret, time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	v := "0"
+	if c.AllowExternalArtwork {
+		v = "1"
+	}
+	_, err := i.db.ExecContext(ctx, `INSERT INTO app_settings(key,value) VALUES(?,?)
+	 ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		"provider_external_artwork:"+c.Name, v)
 	return err
 }
 
@@ -435,7 +465,7 @@ func (i *Index) StoreArtwork(ctx context.Context, titleID, kind, provider, provi
 	now := time.Now().UnixMilli()
 	_, err = i.db.ExecContext(ctx, `INSERT INTO artwork(title_id,kind,provider,provider_ref,content_type,size,sha256,width,height,file_name,selected,created_ms,fetched_ms)
 	 VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?)
-	 ON CONFLICT(title_id,kind,sha256) DO UPDATE SET provider=excluded.provider,provider_ref=excluded.provider_ref,fetched_ms=excluded.fetched_ms`,
+	 ON CONFLICT(title_id,kind,sha256) DO UPDATE SET provider=CASE WHEN artwork.provider='local' THEN artwork.provider ELSE excluded.provider END,provider_ref=CASE WHEN artwork.provider='local' THEN artwork.provider_ref ELSE excluded.provider_ref END,fetched_ms=excluded.fetched_ms`,
 		titleID, kind, cleanField(provider, 64), cleanField(providerRef, 256), contentType,
 		len(encoded), sum, width, height, fileName, now, now)
 	if err != nil {

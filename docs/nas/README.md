@@ -1,6 +1,6 @@
-# NAS library management · 0.5.0
+# NAS library management · 0.5.1
 
-The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no download, console write, installation or conversion routes. Phase 5A adds logical game grouping, metadata corrections and optional, disabled-by-default artwork/metadata providers; the library mount stays read-only and artwork caches under `/data`. The existing desktop application and Docker image have separate entry points.
+The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no download, console write, installation or conversion routes. Phase 5A/5A.1 adds logical game grouping, metadata corrections, optional disabled-by-default artwork/metadata providers and a persistent batch metadata/artwork job; the library mount stays read-only and artwork caches under `/data`. The existing desktop application and Docker image have separate entry points.
 
 [Phase 4 vulnerability review](security-report.md)
 
@@ -55,7 +55,7 @@ The default listener is :8080. Use direct TLS 1.2 or newer. Forwarded headers co
 - The API filters sensitive entries before totals, grouping, duplicate evidence and pagination. It excludes local source paths, filesystem identities and fingerprints. Previews include proposed console destinations. Presentation, theme, page size and scan preferences stay in the browser. Logs show recent management actions and HTTP status only.
 - A background worker owns each scan. SQLite schema 3 records jobs and prevents competing active jobs. Successful publication commits the catalog and job result together. Failures, cancellation before commit and interrupted jobs retain the previous generation. Restart marks abandoned jobs interrupted. Cancellation can lose a race with publication.
 - The dashboard distinguishes an absent root from a changed device or inode. Existing inventory stays browsable offline. Device numbers can change after container recreation and identity cannot prove volume provenance. Inspect the mount locally before approving any replacement. Approval binds to the observed identity and expires on service restart. Empty inventory requires independent approval and can mark all present entries missing.
-- External providers are disabled by default and only contacted on explicit refresh/test. XboxUnity and Xbox CDN use fixed host allowlists over HTTPS; RomM uses the operator-configured host (LAN addresses allowed, link-local/cloud-metadata destinations always rejected). Redirects are revalidated and credentials are stripped across hosts. Artwork is validated/re-encoded, cached under `/data` with a size limit, and served locally; provider secrets never appear in responses, logs or URLs. Enabling a provider requires outbound network access from the container to that provider only.
+- External providers are disabled by default and only contacted on explicit refresh/test. XboxUnity uses a fixed host allowlist over HTTPS (legacy HTTP artwork references are upgraded to HTTPS for trusted XboxUnity hosts only). Xbox CDN is a frozen legacy catalog: HTTPS catalog queries plus plain-HTTP box art from the exact `download.xbox.com` host only (no TLS available there; credentials are never sent and images are validated/re-encoded); its discontinued CoverArt endpoint is not used, and failure backoff plus health reporting prevent hammering it. RomM uses the operator-configured host (LAN addresses allowed, link-local/cloud-metadata destinations always rejected). Redirects are revalidated and credentials are stripped across hosts. Artwork is validated/re-encoded, cached under `/data` with a size limit, and served locally; provider secrets never appear in responses, logs or URLs. Enabling a provider requires outbound network access from the container to that provider only.
 - Verification reports scanner findings. An external SHA-256 reference match proves only equality to that reference. Xbox signatures and internal STFS/SVOD hash chains remain unverified. No checksum submission, repair or persistent checksum results are offered here.
 
 ## HTTP contract
@@ -71,7 +71,7 @@ GET /healthz and GET /readyz are public minimal probes. Readiness returns 503 be
 | POST | /auth/password | currentPassword and newPassword require a fresh login on success |
 | GET | /dashboard | stats, availability, version, current and last jobs, lastIndexedAt and conditional mountConfirmation |
 | GET | /library/statistics | packages, distinct titles, playableTitles, relatedOnlyTitles, editions, unknownPackages, bytes, byKind, duplicates, incomplete, invalid and missing |
-| GET | /library/games | Grouped logical editions (Games mode): search, sort=name\|size\|discs, desc, limit, offset |
+| GET | /library/games | Grouped logical editions (Games mode): collection=all\|god\|iso\|xex\|xbla, search, sort=name\|size\|discs, desc, limit, offset |
 | POST | /library/titles/{titleId}/metadata | Set or clear the user display-name correction (overlay only) |
 | POST | /library/packages/{id}/metadata | Per-package display-name correction for unidentified packages |
 | POST | /library/titles/{titleId}/artwork/refresh | Manually refresh metadata/artwork from enabled providers (optional provider field) |
@@ -79,8 +79,14 @@ GET /healthz and GET /readyz are public minimal probes. Readiness returns 503 be
 | POST | /library/titles/{titleId}/artwork/import | Import local JPEG/PNG artwork as base64 JSON (validated and re-encoded) |
 | POST | /library/titles/{titleId}/artwork/invalidate | Drop cached artwork for a title, optionally one kind |
 | GET | /library/artwork/{id} | Locally cached artwork bytes (authenticated) |
-| GET | /providers | Provider settings without secrets, plus artwork cache usage/limit |
-| POST | /providers/{name} | Save provider enablement/config; secret is write-only |
+| POST | /library/metadata-jobs | Start batch metadata/artwork job {mode: all\|missing-covers\|metadata-only\|artwork-only\|selected, titleIds?, force?}; 202 job |
+| GET | /library/metadata-jobs | Batch jobs, newest first |
+| GET | /library/metadata-jobs/{id} | One batch job with progress counts |
+| GET | /library/metadata-jobs/{id}/items | Per-title job items (status filter, limit, offset) |
+| POST | /library/metadata-jobs/{id}/pause\|resume\|cancel\|retry-failed | Control a batch job; 202 job |
+| GET/POST | /library/metadata-settings | Provider priority, auto-retrieve-missing (opt-in, default off), concurrency/timeout/rate-limit settings |
+| GET | /providers | Provider settings without secrets, provider health, plus artwork cache usage/limit |
+| POST | /providers/{name} | Save provider enablement/config (RomM: allowExternalArtwork opt-in); secret is write-only |
 | POST | /providers/{name}/test | Test an enabled provider connection |
 | POST | /providers/cache | Set artwork cache limit in MiB |
 | GET | /library | Filtered package items and total |

@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, bytes } from './api'
+import { ArtworkJobsPanel } from './ArtworkJobs'
 import './library.css'
 
 type Layout = 'grid' | 'table'
@@ -118,6 +119,13 @@ const kinds: Record<string, string> = {
   avatar: 'Avatar items',
   other: 'Other',
 }
+const collections: Record<string, string> = {
+  all: 'All collections',
+  god: 'GOD',
+  iso: 'ISO',
+  xex: 'XEX',
+  xbla: 'XBLA',
+}
 const states = [
   'discovered',
   'structurally-valid',
@@ -175,16 +183,24 @@ function useRead<T>(url: string, revision: number) {
       clearTimeout(timer)
     }
   }, [url, key])
-  return state?.key === key ? state : undefined
+  // Keep the previous page visible while refetching (e.g. artwork job
+  // progress) so cards update in place instead of flashing a loader.
+  return state?.key === key ? state : state?.data ? { key, data: state.data } : undefined
 }
 
 export const artworkUrl = (id?: number) => (id ? '/api/v1/library/artwork/' + id : '')
 
 function Artwork({ item }: { item: Package }) {
-  if (item.coverArtworkId)
+  const [failed, setFailed] = useState(false)
+  if (item.coverArtworkId && !failed)
     return (
       <div className="lib-art lib-art-img">
-        <img src={artworkUrl(item.coverArtworkId)} alt="" loading="lazy" />
+        <img
+          src={artworkUrl(item.coverArtworkId)}
+          alt=""
+          loading="lazy"
+          onError={() => setFailed(true)}
+        />
       </div>
     )
   const hash = Array.from(item.titleId || String(item.id)).reduce(
@@ -214,14 +230,14 @@ function Artwork({ item }: { item: Package }) {
 }
 
 function GroupArtwork({ group }: { group: Group }) {
-  if (group.coverArtworkId)
-    return (
+  const first = group.discs[0]
+  if (!first)
+    return group.coverArtworkId ? (
       <div className="lib-art lib-art-img">
         <img src={artworkUrl(group.coverArtworkId)} alt="" loading="lazy" />
       </div>
-    )
-  const first = group.discs[0]
-  return first ? <Artwork item={{ ...first, coverArtworkId: undefined }} /> : null
+    ) : null
+  return <Artwork item={{ ...first, coverArtworkId: group.coverArtworkId }} />
 }
 
 function Findings({ p }: { p: Package }) {
@@ -250,12 +266,11 @@ function Detail({ item, close, revision }: { item: Package; close: () => void; r
   const url =
     !item.missing && known(item.titleId) ? '/library/games/' + encodeURIComponent(item.titleId) : ''
   const game = useRead<Game>(url, revision + localRev)
-  const act = async (fn: () => Promise<unknown>, done: string) => {
+  const act = async (fn: () => Promise<string | void>, done: string) => {
     setBusy(true)
     setNote('')
     try {
-      await fn()
-      setNote(done)
+      setNote((await fn()) || done)
       bump(localRev + 1)
     } catch (e) {
       setNote(e instanceof Error ? e.message : 'Request failed.')
@@ -396,10 +411,23 @@ function Detail({ item, close, revision }: { item: Package; close: () => void; r
                   {},
                 )
                 const summary = res.results
-                  .map((r) => r.provider + ': ' + (r.ok ? r.artworkStored + ' artwork stored' : r.error || 'failed'))
+                  .map(
+                    (r) =>
+                      r.provider +
+                      ': ' +
+                      (r.ok
+                        ? r.artworkStored
+                          ? r.artworkStored + ' artwork stored'
+                          : 'metadata retrieved, no artwork stored'
+                        : r.error || 'failed'),
+                  )
                   .join(' · ')
-                if (!res.results.some((r) => r.ok)) throw new Error(summary || 'No provider returned metadata.')
-                setNote(summary)
+                if (!res.results.some((r) => r.ok))
+                  throw new Error(summary || 'No provider returned metadata.')
+                return res.results.every((r) => r.ok)
+                  ? 'Metadata refreshed. ' + summary
+                  : 'Partially refreshed — some providers failed, so this is not a complete success. ' +
+                      summary
               }, 'Metadata refreshed.')
             }
           >
@@ -612,6 +640,13 @@ function Browser({ kind, issues, view, pageSize, revision }: Props) {
   const [selected, select] = useState<Package>()
   const [advanced, toggle] = useState(!!initial.validation || initial.missing === 'true')
   const [retry, reload] = useState(0)
+  const [collection, setCollection] = useState(kind in collections ? kind : 'all')
+  const [selecting, setSelecting] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const toggleSelected = (titleId: string) =>
+    setSelectedIds((ids) =>
+      ids.includes(titleId) ? ids.filter((id) => id !== titleId) : [...ids, titleId],
+    )
   const change = (key: keyof typeof q, value: string) => {
     setQ({ ...q, [key]: value })
     page(0)
@@ -624,6 +659,7 @@ function Browser({ kind, issues, view, pageSize, revision }: Props) {
     revision + retry,
   )
   const groupParams = new URLSearchParams({
+    collection,
     search: q.search,
     sort: ['name', 'size', 'discs'].includes(q.sort) ? q.sort : 'name',
     desc: q.desc,
@@ -690,6 +726,12 @@ function Browser({ kind, issues, view, pageSize, revision }: Props) {
           </span>
         </div>
       )}
+      {!issues && (
+        <ArtworkJobsPanel
+          selectedTitleIds={selectedIds}
+          onProgress={() => reload((n) => n + 1)}
+        />
+      )}
       <div className="lib-bar">
         <label className="lib-search">
           <Search size={17} />
@@ -702,12 +744,44 @@ function Browser({ kind, issues, view, pageSize, revision }: Props) {
             onChange={(e) => change('search', e.target.value)}
           />
         </label>
+        {mode === 'games' && !issues && (
+          <>
+            <select
+              aria-label="Collection"
+              value={collection}
+              onChange={(e) => {
+                setCollection(e.target.value)
+                change('kind', e.target.value === 'all' ? '' : e.target.value)
+              }}
+            >
+              {Object.entries(collections).map(([v, l]) => (
+                <option key={v} value={v}>
+                  {l}
+                </option>
+              ))}
+            </select>
+            <button
+              aria-pressed={selecting}
+              onClick={() => setSelecting(!selecting)}
+              title="Select titles for a force-refresh artwork job"
+            >
+              Select titles{selectedIds.length ? ' (' + selectedIds.length + ')' : ''}
+            </button>
+            {!!selectedIds.length && (
+              <button onClick={() => setSelectedIds([])}>Clear selection</button>
+            )}
+          </>
+        )}
         {mode === 'packages' && (
           <>
         <select
           aria-label="Package kind"
           value={q.kind}
-          onChange={(e) => change('kind', e.target.value)}
+          onChange={(e) => {
+            change('kind', e.target.value)
+            if (e.target.value in collections) setCollection(e.target.value)
+            else if (!e.target.value) setCollection('all')
+          }}
         >
           <option value="">All kinds</option>
           {Object.entries(kinds).map(([v, l]) => (
@@ -858,9 +932,17 @@ function Browser({ kind, issues, view, pageSize, revision }: Props) {
           )}
           {groups.map((g) => (
             <button
-              className="lib-item"
+              className={'lib-item' + (selectedIds.includes(g.titleId) ? ' lib-selected' : '')}
               key={g.titleId + '/' + g.key}
-              onClick={() => g.discs[0] && select(g.discs[0])}
+              aria-pressed={selecting ? selectedIds.includes(g.titleId) : undefined}
+              aria-label={
+                selecting
+                  ? (selectedIds.includes(g.titleId) ? 'Deselect ' : 'Select ') + g.name
+                  : undefined
+              }
+              onClick={() =>
+                selecting ? toggleSelected(g.titleId) : g.discs[0] && select(g.discs[0])
+              }
             >
               {layout === 'grid' && <GroupArtwork group={g} />}
               <span className="lib-name">
@@ -880,6 +962,9 @@ function Browser({ kind, issues, view, pageSize, revision }: Props) {
               <code>{g.titleId}</code>
               <span>{bytes(g.size)}</span>
               <span className="lib-flags">
+                {selectedIds.includes(g.titleId) && (
+                  <span className="lib-selected-flag">Selected for refresh</span>
+                )}
                 {g.incomplete && <span>Incomplete · missing disc {g.missingDiscs.join(', ')}</span>}
                 {g.ambiguous && <span>Ambiguous edition</span>}
                 {!g.incomplete && !g.ambiguous && <span className="lib-neutral">Grouped</span>}

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"godsend/services/library"
 	"godsend/services/metadata"
@@ -137,19 +138,71 @@ func validTitleParam(w http.ResponseWriter, raw string) (string, bool) {
 
 var knownProviders = []string{"xboxunity", "romm", "xbox-cdn"}
 
+// Shared provider instances so health/backoff state (notably the legacy
+// Xbox CDN failure backoff) survives across requests instead of resetting
+// on every refresh. RomM instances are keyed by their non-secret config;
+// the secret is refreshed in place when it changes.
+var providerCache = struct {
+	sync.Mutex
+	byKey map[string]metadata.Provider
+}{byKey: map[string]metadata.Provider{}}
+
 func buildProvider(cfg library.ProviderConfig) (metadata.Provider, error) {
+	key := cfg.Name
+	if cfg.Name == "romm" {
+		key = fmt.Sprintf("romm|%s|%s|%t", cfg.BaseURL, cfg.Username, cfg.AllowExternalArtwork)
+	}
+	providerCache.Lock()
+	defer providerCache.Unlock()
+	if existing, ok := providerCache.byKey[key]; ok {
+		if romm, isRomM := existing.(*metadata.RomM); isRomM {
+			romm.Secret = cfg.Secret
+		}
+		return existing, nil
+	}
+	var provider metadata.Provider
 	switch cfg.Name {
 	case "xboxunity":
-		return &metadata.XboxUnity{}, nil
+		provider = &metadata.XboxUnity{}
 	case "xbox-cdn":
-		return &metadata.XboxCDN{}, nil
+		provider = &metadata.XboxCDN{}
 	case "romm":
-		return &metadata.RomM{BaseURL: cfg.BaseURL, Username: cfg.Username, Secret: cfg.Secret}, nil
+		provider = &metadata.RomM{BaseURL: cfg.BaseURL, Username: cfg.Username, Secret: cfg.Secret,
+			AllowExternalArtwork: cfg.AllowExternalArtwork}
+	default:
+		return nil, errors.New("unknown provider")
 	}
-	return nil, errors.New("unknown provider")
+	providerCache.byKey[key] = provider
+	return provider, nil
+}
+
+type providerHealthDTO struct {
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+	Legacy bool   `json:"legacy,omitempty"`
+}
+
+func providerHealth(cfg library.ProviderConfig) *providerHealthDTO {
+	provider, err := buildProvider(cfg)
+	if err != nil {
+		return nil
+	}
+	reporter, ok := provider.(metadata.HealthReporter)
+	if !ok {
+		return nil
+	}
+	h := reporter.Health()
+	return &providerHealthDTO{Status: string(h.Status), Detail: h.Detail, Legacy: h.Legacy}
 }
 
 func providerErrorCode(err error) string {
+	// Prefer the provider package's own sanitized kind when it has one.
+	switch kind := string(metadata.KindOf(err)); kind {
+	case "not_found", "provider_unavailable", "malformed_response",
+		"untrusted_destination", "provider_disabled", "auth_failed",
+		"unsupported_media":
+		return kind
+	}
 	switch {
 	case errors.Is(err, metadata.ErrNotFound):
 		return "not_found"
@@ -165,11 +218,14 @@ func providerErrorCode(err error) string {
 }
 
 type refreshResultDTO struct {
-	Provider       string `json:"provider"`
-	OK             bool   `json:"ok"`
-	Error          string `json:"error,omitempty"`
-	ArtworkStored  int    `json:"artworkStored"`
-	CanonicalTitle string `json:"canonicalTitle,omitempty"`
+	Provider       string   `json:"provider"`
+	OK             bool     `json:"ok"`
+	Partial        bool     `json:"partial,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
+	ArtworkErrors  []string `json:"artworkErrors,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	ArtworkStored  int      `json:"artworkStored"`
+	CanonicalTitle string   `json:"canonicalTitle,omitempty"`
 }
 
 // refreshTitle runs enabled providers (or one named provider) for a title,
@@ -194,8 +250,13 @@ func refreshTitle(ctx context.Context, idx *library.Index, titleID, only string)
 	for _, c := range configs {
 		byName[c.Name] = c
 	}
+	// Manual refresh follows the same persisted provider priority as batch.
+	order := knownProviders
+	if settings, err := idx.BatchSettings(ctx); err == nil {
+		order = effectivePriority(settings.ProviderPriority)
+	}
 	results := []refreshResultDTO{}
-	for _, providerName := range knownProviders {
+	for _, providerName := range order {
 		if only != "" && only != providerName {
 			continue
 		}
@@ -219,7 +280,8 @@ func refreshTitle(ctx context.Context, idx *library.Index, titleID, only string)
 			results = append(results, res)
 			continue
 		}
-		res.OK = true
+		res.Partial = found.Partial
+		res.Warnings = found.Warnings
 		res.CanonicalTitle = displayText(found.CanonicalTitle)
 		if found.CanonicalTitle != "" || found.Description != "" || found.Publisher != "" {
 			_, _ = idx.SetProviderMetadata(ctx, library.TitleMetadata{
@@ -237,14 +299,22 @@ func refreshTitle(ctx context.Context, idx *library.Index, titleID, only string)
 			}
 			data, err := provider.FetchArtwork(ctx, cand)
 			if err != nil {
+				// Never swallow artwork failures silently: a metadata-only
+				// outcome must be visible as partial, with the reason kind.
+				res.ArtworkErrors = append(res.ArtworkErrors, providerErrorCode(err))
 				continue
 			}
 			if _, err := idx.StoreArtwork(ctx, titleID, cand.Kind, providerName, cand.ProviderRef, data); err != nil {
+				res.ArtworkErrors = append(res.ArtworkErrors, "invalid_artwork")
 				continue
 			}
 			perKind[cand.Kind]++
 			res.ArtworkStored++
 		}
+		if len(found.Artwork) > 0 && res.ArtworkStored == 0 {
+			res.Partial = true
+		}
+		res.OK = !res.Partial
 		results = append(results, res)
 	}
 	return results, nil
@@ -270,6 +340,16 @@ func registerLibraryTools(mux *http.ServeMux, idx *library.Index) {
 			switch key {
 			case "search":
 				f.Search = strings.TrimSpace(v)
+			case "collection", "kind":
+				// Packages-mode collection (all/GOD/ISO/XEX/XBLA); "kind"
+				// is accepted as an alias because Packages mode names the
+				// same selection that way. Both must agree when present.
+				collection, ok := library.NormalizeCollection(v)
+				if !ok || (f.Collection != "" && f.Collection != collection) {
+					fail(w, 400, "invalid_filter")
+					return
+				}
+				f.Collection = collection
 			case "sort":
 				switch v {
 				case "", "name", "size", "discs":
@@ -521,11 +601,19 @@ func registerLibraryTools(mux *http.ServeMux, idx *library.Index) {
 }
 
 type providerDTO struct {
-	Name      string `json:"name"`
-	Enabled   bool   `json:"enabled"`
-	BaseURL   string `json:"baseUrl"`
-	Username  string `json:"username"`
-	HasSecret bool   `json:"hasSecret"`
+	Name                 string             `json:"name"`
+	Enabled              bool               `json:"enabled"`
+	BaseURL              string             `json:"baseUrl"`
+	Username             string             `json:"username"`
+	HasSecret            bool               `json:"hasSecret"`
+	AllowExternalArtwork bool               `json:"allowExternalArtwork"`
+	Health               *providerHealthDTO `json:"health,omitempty"`
+}
+
+func toProviderDTO(c library.ProviderConfig) providerDTO {
+	return providerDTO{Name: c.Name, Enabled: c.Enabled, BaseURL: c.BaseURL,
+		Username: c.Username, HasSecret: c.Secret != "",
+		AllowExternalArtwork: c.AllowExternalArtwork, Health: providerHealth(c)}
 }
 
 func registerProviders(mux *http.ServeMux, idx *library.Index) {
@@ -544,7 +632,8 @@ func registerProviders(mux *http.ServeMux, idx *library.Index) {
 		for _, name := range knownProviders {
 			c := byName[name]
 			// Secret is never serialized; only whether one is stored.
-			out = append(out, providerDTO{name, c.Enabled, c.BaseURL, c.Username, c.Secret != ""})
+			c.Name = name
+			out = append(out, toProviderDTO(c))
 		}
 		used, entries, _ := idx.ArtworkCacheStats(r.Context())
 		limit, _ := idx.ArtworkCacheLimit(r.Context())
@@ -581,11 +670,12 @@ func registerProviders(mux *http.ServeMux, idx *library.Index) {
 			return
 		}
 		var body struct {
-			Enabled     bool   `json:"enabled"`
-			BaseURL     string `json:"baseUrl"`
-			Username    string `json:"username"`
-			Secret      string `json:"secret"`
-			ClearSecret bool   `json:"clearSecret"`
+			Enabled              bool   `json:"enabled"`
+			BaseURL              string `json:"baseUrl"`
+			Username             string `json:"username"`
+			Secret               string `json:"secret"`
+			ClearSecret          bool   `json:"clearSecret"`
+			AllowExternalArtwork bool   `json:"allowExternalArtwork"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -624,12 +714,13 @@ func registerProviders(mux *http.ServeMux, idx *library.Index) {
 		cfg := library.ProviderConfig{
 			Name: name, Enabled: body.Enabled, BaseURL: body.BaseURL,
 			Username: body.Username, Secret: secret,
+			AllowExternalArtwork: body.AllowExternalArtwork && name == "romm",
 		}
 		if err := idx.SetProviderConfig(r.Context(), cfg); err != nil {
 			fail(w, 400, "invalid_provider_config")
 			return
 		}
-		respond(w, 200, providerDTO{name, cfg.Enabled, cfg.BaseURL, cfg.Username, cfg.Secret != ""})
+		respond(w, 200, toProviderDTO(cfg))
 	})
 	mux.HandleFunc("POST "+base+"/{name}/test", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")

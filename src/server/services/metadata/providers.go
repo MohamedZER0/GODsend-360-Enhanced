@@ -2,15 +2,20 @@ package metadata
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
+	"html"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
@@ -26,22 +31,177 @@ func jsonHeaders() http.Header {
 
 func imageHeaders() http.Header {
 	h := http.Header{}
+	// Only formats the artwork cache can store. In particular this does
+	// not invite WebP, which the cache cannot decode (see RomM).
 	h.Set("Accept", "image/jpeg,image/png")
 	return h
+}
+
+// healthState tracks the last outcome of a provider for Health() and, for
+// XboxCDN, failure backoff so a dead legacy endpoint is not hammered once
+// per title in a batch refresh.
+type healthState struct {
+	mu          sync.Mutex
+	status      HealthStatus
+	detail      string
+	checkedAt   time.Time
+	failures    int
+	backoffTill time.Time
+}
+
+func (h *healthState) recordSuccess(detail string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.status = HealthOK
+	h.detail = detail
+	h.checkedAt = time.Now()
+	h.failures = 0
+	h.backoffTill = time.Time{}
+}
+
+// recordFailure notes a failure and returns the backoff now in effect.
+// Backoff grows 1m, 2m, 4m ... capped at 30m.
+func (h *healthState) recordFailure(detail string, now time.Time) time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.status = HealthUnavailable
+	h.detail = detail
+	h.checkedAt = now
+	h.failures++
+	backoff := time.Minute << min(h.failures-1, 5)
+	if backoff > 30*time.Minute {
+		backoff = 30 * time.Minute
+	}
+	h.backoffTill = now.Add(backoff)
+	return backoff
+}
+
+func (h *healthState) snapshot(legacy bool, legacyDetail string) Health {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := Health{
+		Status:    h.status,
+		Detail:    h.detail,
+		Legacy:    legacy,
+		CheckedAt: h.checkedAt,
+	}
+	if out.Status == "" {
+		out.Status = HealthUnknown
+	}
+	if legacy && legacyDetail != "" {
+		if out.Detail != "" {
+			out.Detail += "; "
+		}
+		out.Detail += legacyDetail
+	}
+	if remaining := time.Until(h.backoffTill); remaining > 0 {
+		out.RetryAfter = remaining
+	}
+	return out
+}
+
+func (h *healthState) inBackoff(now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return now.Before(h.backoffTill)
+}
+
+// flexTitleID accepts a Title ID as an 8-hex string ("415608C3"), a decimal
+// string ("1096157379", as Xbox CDN's live:titleId emits) or a JSON number,
+// and normalises to upper-case hex. Empty/invalid values yield "".
+type flexTitleID string
+
+func (f *flexTitleID) UnmarshalJSON(data []byte) error {
+	*f = flexTitleID(parseTitleIDValue(string(data)))
+	return nil
+}
+
+func parseTitleIDValue(raw string) string {
+	raw = strings.Trim(strings.TrimSpace(raw), `"`)
+	if raw == "" || raw == "null" {
+		return ""
+	}
+	if validTitleID(raw) {
+		return strings.ToUpper(raw)
+	}
+	// Decimal form. Only accept values that fit in 32 bits and are not
+	// the invalid all-zero/all-ones IDs; an 8-digit all-numeric string
+	// is ambiguous with hex, so hex (handled above) wins.
+	if n, err := strconv.ParseUint(raw, 10, 32); err == nil && n != 0 && n != 0xFFFFFFFF {
+		return fmt.Sprintf("%08X", n)
+	}
+	return ""
+}
+
+// flexFloat accepts a JSON number, a numeric string ("4", as XboxUnity's
+// rating emits) or null.
+type flexFloat float64
+
+func (f *flexFloat) UnmarshalJSON(data []byte) error {
+	raw := strings.Trim(strings.TrimSpace(string(data)), `"`)
+	if raw == "" || raw == "null" {
+		*f = 0
+		return nil
+	}
+	n, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		*f = 0 // a junk rating must not sink the whole response
+		return nil
+	}
+	*f = flexFloat(n)
+	return nil
+}
+
+// flexBool accepts a JSON bool, a number, or a string ("1"/"true"/"0").
+type flexBool bool
+
+func (f *flexBool) UnmarshalJSON(data []byte) error {
+	raw := strings.ToLower(strings.Trim(strings.TrimSpace(string(data)), `"`))
+	*f = flexBool(raw == "true" || raw == "1" || raw == "yes")
+	return nil
 }
 
 // ---- XboxUnity -----------------------------------------------------------
 // Reuses the interfaces the original GODsend already relies on
 // (services/title_lookup.go TitleList search and electron coverArtService
 // /api/Covers), upgraded to HTTPS and restricted to xboxunity.net hosts.
-// Cover rows pointing at third-party hosts are dropped rather than fetched.
+//
+// Live-verified 2026-12-17 (Title IDs 5345080E, 415608C3, 57520828):
+//   - GET https://xboxunity.net/api/Covers/<TITLEID> -> 200
+//     application/json, a bare array of rows:
+//     {titleid:"415608C3" (hex string), name, official:bool,
+//      filesize:"503185" (string), url/front/thumbnail:
+//      "http://assets.xboxunity.net/api/boxart{,front,sm}/<id>",
+//      author:"41988", uploaddate, rating:"4"|null (STRING or null),
+//      link:"1"}. Unknown IDs return 200 with [].
+//     The string rating is what broke Phase 5A: unmarshalling it into a
+//     float64 failed the whole response as malformed_response.
+//   - Artwork URLs are plain HTTP on assets.xboxunity.net, but the same
+//     paths serve 200 image/jpeg over HTTPS, so trusted XboxUnity hosts
+//     are upgraded to HTTPS. Cover rows pointing at third-party hosts are
+//     dropped rather than fetched.
+//   - GET https://xboxunity.net/Resources/Lib/TitleList.php?search=<ID>
+//     -> 200 text/html content type with a JSON body
+//     {Items:[{TitleID,Name,TitleType:"360",Covers:"52",...}],Count,...}.
+//   - The service is slow (about 11s per request when measured); the
+//     Fetcher timeout covers it, and partial results keep one slow or
+//     failing sub-request from discarding the other.
 
 type XboxUnity struct {
 	BaseURL string // test seam; empty means https://xboxunity.net
 	Fetcher *Fetcher
+
+	health healthState
 }
 
 func (p *XboxUnity) Name() string { return "xboxunity" }
+
+func (p *XboxUnity) Health() Health { return p.health.snapshot(false, "") }
+
+// knownTitleID is a long-lived, cover-rich title used for connection
+// tests so Test validates the real response schema instead of an empty
+// result for an invalid ID.
+const xboxUnityTestTitleID = "415608C3"
 
 func (p *XboxUnity) base() string {
 	if p.BaseURL != "" {
@@ -57,119 +217,261 @@ func (p *XboxUnity) fetcher() *Fetcher {
 	return &Fetcher{AllowedHosts: []string{"xboxunity.net", "*.xboxunity.net"}}
 }
 
-func (p *XboxUnity) Test(ctx context.Context) error {
-	_, _, err := p.fetcher().Fetch(ctx, p.base()+"/api/Covers/00000000", jsonHeaders(), maxJSONBytes)
-	if err == ErrNotFound {
-		return nil
+// trustedArtworkURL upgrades plain-HTTP artwork on trusted XboxUnity hosts
+// to HTTPS and rejects anything else. Relative URLs resolve against the
+// provider base.
+func (p *XboxUnity) trustedArtworkURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
 	}
-	return err
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return ""
+	}
+	if u.Host == "" {
+		base, err := url.Parse(p.base() + "/")
+		if err != nil {
+			return ""
+		}
+		u = base.ResolveReference(u)
+	}
+	if !p.fetcher().hostAllowed(u.Hostname()) {
+		return ""
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		// Upgrade trusted XboxUnity hosts to HTTPS (assets.* verified
+		// to serve the same paths over HTTPS). Plain HTTP is otherwise
+		// only kept for loopback mock servers in tests; production
+		// allowlists contain only XboxUnity hosts.
+		host := strings.ToLower(u.Hostname())
+		switch {
+		case host == "xboxunity.net" || strings.HasSuffix(host, ".xboxunity.net"):
+			u.Scheme = "https"
+		case isLoopbackHost(host):
+		default:
+			return ""
+		}
+	default:
+		return ""
+	}
+	u.Fragment = ""
+	return u.String()
+}
+
+type xboxUnityCoverRow struct {
+	TitleID    flexTitleID `json:"titleid"`
+	TitleIDAlt flexTitleID `json:"TitleID"`
+	Name       string      `json:"name"`
+	Front      string      `json:"front"`
+	Thumbnail  string      `json:"thumbnail"`
+	URL        string      `json:"url"`
+	Official   flexBool    `json:"official"`
+	Rating     flexFloat   `json:"rating"`
+}
+
+func (r xboxUnityCoverRow) titleID() string {
+	if r.TitleID != "" {
+		return string(r.TitleID)
+	}
+	return string(r.TitleIDAlt)
+}
+
+func (p *XboxUnity) fetchCovers(ctx context.Context, titleID string) ([]xboxUnityCoverRow, error) {
+	body, _, err := p.fetcher().Fetch(ctx, p.base()+"/api/Covers/"+titleID, jsonHeaders(), maxJSONBytes)
+	if err != nil {
+		return nil, withProvider(err, p.Name(), "covers")
+	}
+	var rows []xboxUnityCoverRow
+	if json.Unmarshal(body, &rows) != nil {
+		return nil, providerError(p.Name(), "covers", KindMalformed, "cover list is not the expected JSON array")
+	}
+	return rows, nil
+}
+
+func (p *XboxUnity) Test(ctx context.Context) error {
+	rows, err := p.fetchCovers(ctx, xboxUnityTestTitleID)
+	if err != nil {
+		p.health.recordFailure(KindOf(err).String(), time.Now())
+		return err
+	}
+	if len(rows) == 0 {
+		err := providerError(p.Name(), "covers", KindUnavailable, "known title returned no covers")
+		p.health.recordFailure("empty cover list for known title", time.Now())
+		return err
+	}
+	p.health.recordSuccess("")
+	return nil
 }
 
 func (p *XboxUnity) Lookup(ctx context.Context, q Query) (Result, error) {
 	if !validTitleID(q.TitleID) {
-		return Result{}, ErrNotFound
+		return Result{}, providerError(p.Name(), "lookup", KindNotFound, "invalid title id")
 	}
 	titleID := strings.ToUpper(q.TitleID)
-	var result Result
-	result.ProviderRef = titleID
-	// Canonical title from TitleList.
+	result := Result{ProviderRef: titleID}
+	var titleErr, coversErr error
+
+	// Canonical title from TitleList. A failure here must not discard
+	// artwork, and vice versa: collect both, then decide.
 	body, _, err := p.fetcher().Fetch(ctx,
 		p.base()+"/Resources/Lib/TitleList.php?search="+url.QueryEscape(titleID), jsonHeaders(), maxJSONBytes)
-	if err != nil && err != ErrNotFound {
-		return Result{}, err
-	}
-	if err == nil {
+	switch {
+	case err == nil:
 		var list struct {
 			Items []struct {
-				Name    string `json:"Name"`
-				TitleID string `json:"TitleID"`
+				Name    string      `json:"Name"`
+				TitleID flexTitleID `json:"TitleID"`
 			} `json:"Items"`
 		}
 		if json.Unmarshal(body, &list) != nil {
-			return Result{}, ErrMalformed
-		}
-		for _, item := range list.Items {
-			if item.TitleID == "" || strings.EqualFold(item.TitleID, titleID) {
-				result.CanonicalTitle = strings.TrimSpace(item.Name)
-				break
+			titleErr = providerError(p.Name(), "title", KindMalformed, "title list is not the expected JSON")
+		} else {
+			for _, item := range list.Items {
+				if item.TitleID == "" || string(item.TitleID) == titleID {
+					result.CanonicalTitle = strings.TrimSpace(item.Name)
+					break
+				}
 			}
 		}
+	case errors.Is(err, ErrNotFound):
+		// No title entry; covers may still exist.
+	default:
+		titleErr = withProvider(err, p.Name(), "title")
 	}
-	// Covers.
-	body, _, err = p.fetcher().Fetch(ctx, p.base()+"/api/Covers/"+titleID, jsonHeaders(), maxJSONBytes)
-	if err != nil && err != ErrNotFound {
-		return Result{}, err
+
+	rows, err := p.fetchCovers(ctx, titleID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		coversErr = err
 	}
 	if err == nil {
-		var rows []struct {
-			TitleID    string  `json:"titleid"`
-			TitleIDAlt string  `json:"TitleID"`
-			Front      string  `json:"front"`
-			Thumbnail  string  `json:"thumbnail"`
-			URL        string  `json:"url"`
-			Official   bool    `json:"official"`
-			Rating     float64 `json:"rating"`
-		}
-		if json.Unmarshal(body, &rows) != nil {
-			return Result{}, ErrMalformed
-		}
 		sort.SliceStable(rows, func(a, b int) bool {
 			if rows[a].Official != rows[b].Official {
-				return rows[a].Official
+				return bool(rows[a].Official)
 			}
 			return rows[a].Rating > rows[b].Rating
 		})
 		seen := map[string]bool{}
-		for _, row := range rows {
-			rowTitle := row.TitleID
-			if rowTitle == "" {
-				rowTitle = row.TitleIDAlt
+		add := func(kind, raw string) {
+			candURL := p.trustedArtworkURL(raw)
+			if candURL == "" || seen[kind+"\x00"+candURL] {
+				return
 			}
-			if rowTitle != "" && !strings.EqualFold(rowTitle, titleID) {
+			seen[kind+"\x00"+candURL] = true
+			result.Artwork = append(result.Artwork,
+				ArtworkCandidate{Kind: kind, URL: candURL, ProviderRef: titleID})
+		}
+		for _, row := range rows {
+			if rowTitle := row.titleID(); rowTitle != "" && rowTitle != titleID {
 				continue // never attach another title's artwork
 			}
-			for _, cand := range []ArtworkCandidate{
-				{Kind: "cover", URL: firstNonEmpty(row.Front, row.URL), ProviderRef: titleID},
-				{Kind: "icon", URL: row.Thumbnail, ProviderRef: titleID},
-			} {
-				if cand.URL == "" || seen[cand.Kind+"\x00"+cand.URL] {
-					continue
-				}
-				if !p.fetcher().hostAllowed(hostOf(cand.URL)) {
-					continue
-				}
-				seen[cand.Kind+"\x00"+cand.URL] = true
-				result.Artwork = append(result.Artwork, cand)
+			if result.CanonicalTitle == "" {
+				result.CanonicalTitle = strings.TrimSpace(row.Name)
 			}
+			// front is the portrait cover Aurora shows; url is the full
+			// box wrap, kept as a later cover candidate; thumbnail is
+			// the small icon.
+			add("cover", row.Front)
+			add("cover", row.URL)
+			add("icon", row.Thumbnail)
 			if len(result.Artwork) >= 8 {
 				break
 			}
 		}
 	}
+
 	if result.CanonicalTitle == "" && len(result.Artwork) == 0 {
-		return Result{}, ErrNotFound
+		// Nothing usable. Surface the more informative failure: a
+		// malformed/unavailable covers response over a title failure,
+		// and either over a plain not-found.
+		if coversErr != nil {
+			p.health.recordFailure(KindOf(coversErr).String(), time.Now())
+			return Result{}, coversErr
+		}
+		if titleErr != nil {
+			p.health.recordFailure(KindOf(titleErr).String(), time.Now())
+			return Result{}, titleErr
+		}
+		return Result{}, providerError(p.Name(), "lookup", KindNotFound, "")
 	}
+	if titleErr != nil {
+		result.warn(WarnTitleLookupFailed)
+	}
+	if coversErr != nil {
+		result.warn(WarnCoversFailed)
+	}
+	if len(result.Artwork) == 0 {
+		result.warn(WarnNoArtwork)
+	}
+	p.health.recordSuccess("")
 	return result, nil
 }
 
 func (p *XboxUnity) FetchArtwork(ctx context.Context, c ArtworkCandidate) ([]byte, error) {
-	body, _, err := p.fetcher().Fetch(ctx, c.URL, imageHeaders(), maxImageBytes)
-	return body, err
+	candURL := p.trustedArtworkURL(c.URL)
+	if candURL == "" {
+		return nil, providerError(p.Name(), "artwork", KindUntrusted, "artwork host is not a trusted XboxUnity host")
+	}
+	body, _, err := p.fetcher().Fetch(ctx, candURL, imageHeaders(), maxImageBytes)
+	if err != nil {
+		return nil, withProvider(err, p.Name(), "artwork")
+	}
+	return body, nil
 }
 
 // ---- Xbox CDN ------------------------------------------------------------
-// Reuses the catalog endpoints from the original coverArtService: CoverArt
-// by Title ID plus the Catalog.asmx FindGames query whose live:image
-// relationship types identify icon/background/banner assets. Only
-// *.xboxlive.com / *.xbox.com destinations are fetched.
+// Legacy Xbox 360 marketplace catalog, as used by the original
+// coverArtService. Live-verified 2026-12-17 (5345080E, 415608C3, 57520828):
+//   - GET https://catalog.xboxlive.com/Catalog/Catalog.asmx/Query?
+//     methodName=FindGames&Names=MediaIds&Values=66acd000-77fe-1000-9115-
+//     d802<TITLEID>&... -> 200 text/xml Atom feed (frozen; <updated>
+//     2024-04-16), totalItems 1 for known titles, 0 for unknown. Entry
+//     carries live:fullTitle, live:description, live:developer,
+//     live:publisher, live:releaseDate and live:titleId as a DECIMAL
+//     string. live:image rows carry live:relationshipType for the main
+//     assets: 23 tile/icon, 25 background, 27 banner, 33 box art
+//     (boxartsm.jpg + boxartlg.jpg); screenshots have no relationship
+//     type. Phase 5A queried catalog-cdn.xboxlive.com over HTTPS, which
+//     drops the connection (that host is HTTP-only), so every lookup
+//     failed as provider_unavailable and discarded the cover candidate.
+//   - Artwork lives on download.xbox.com over plain HTTP only: port 443
+//     answers with plain HTTP (no TLS). The paths are predictable:
+//     /content/images/66acd000-77fe-1000-9115-d802<titleid-lower>/<lcid>/
+//     boxartlg.jpg, which gives a direct cover candidate independent of
+//     the catalog query. HTTP is therefore allowed for that exact host
+//     only (Fetcher.AllowHTTPHosts); no credentials exist to leak, the
+//     host allowlist and public-address pinning still apply, and the
+//     artwork cache re-encodes bounded JPEG/PNG before storage.
+//   - The old direct CoverArt endpoint
+//     (catalog.xboxlive.com/Catalog/Product/CoverArt/<ID>/<locale>/1)
+//     is discontinued: 404 text/html for every title/locale/size
+//     variant tried, over both schemes. It is no longer used.
+
+const xboxCDNLegacyDetail = "legacy Xbox 360 catalog (frozen 2024); CoverArt endpoint discontinued, artwork served over HTTP from download.xbox.com"
 
 type XboxCDN struct {
 	Locale  string // default en-US
 	BaseURL string // test seam for the catalog host
 	Fetcher *Fetcher
+
+	health healthState
+	now    func() time.Time // test seam
 }
 
 func (p *XboxCDN) Name() string { return "xbox-cdn" }
+
+func (p *XboxCDN) Health() Health {
+	return p.health.snapshot(true, xboxCDNLegacyDetail)
+}
+
+func (p *XboxCDN) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
 
 func (p *XboxCDN) locale() string {
 	if regexp.MustCompile(`^[a-z]{2}-[A-Z]{2}$`).MatchString(p.Locale) {
@@ -178,11 +480,47 @@ func (p *XboxCDN) locale() string {
 	return "en-US"
 }
 
+// lcid maps a locale to the numeric folder used in download.xbox.com
+// artwork paths (1033 is en-US, as seen in live feeds).
+func (p *XboxCDN) lcid() string {
+	switch p.locale() {
+	case "en-GB":
+		return "2057"
+	case "ja-JP":
+		return "1041"
+	case "de-DE":
+		return "1031"
+	case "fr-FR":
+		return "1036"
+	case "es-ES":
+		return "3082"
+	case "it-IT":
+		return "1040"
+	case "pt-BR":
+		return "1046"
+	case "ko-KR":
+		return "1042"
+	case "zh-CN":
+		return "2052"
+	case "zh-TW":
+		return "1028"
+	case "ru-RU":
+		return "1049"
+	case "pl-PL":
+		return "1045"
+	default:
+		return "1033"
+	}
+}
+
 func (p *XboxCDN) fetcher() *Fetcher {
 	if p.Fetcher != nil {
 		return p.Fetcher
 	}
-	return &Fetcher{AllowedHosts: []string{"*.xboxlive.com", "*.xbox.com"}}
+	return &Fetcher{
+		AllowedHosts:   []string{"*.xboxlive.com", "*.xbox.com"},
+		AllowHTTPHosts: []string{"download.xbox.com"},
+	}
 }
 
 func (p *XboxCDN) catalogBase() string {
@@ -192,37 +530,81 @@ func (p *XboxCDN) catalogBase() string {
 	return "https://catalog.xboxlive.com"
 }
 
-func (p *XboxCDN) cdnBase() string {
+// directCoverURL is the predictable box-art path, independent of the
+// catalog query. With a test-seam BaseURL it points at the mock server.
+func (p *XboxCDN) directCoverURL(titleID string) string {
+	path := fmt.Sprintf("/content/images/66acd000-77fe-1000-9115-d802%s/%s/boxartlg.jpg",
+		strings.ToLower(titleID), p.lcid())
 	if p.BaseURL != "" {
-		return strings.TrimSuffix(p.BaseURL, "/")
+		return strings.TrimSuffix(p.BaseURL, "/") + path
 	}
-	return "https://catalog-cdn.xboxlive.com"
+	return "http://download.xbox.com" + path
 }
+
+// trustedAssetURL validates a catalog artwork URL: HTTPS on an allowlisted
+// Xbox host, or plain HTTP only on download.xbox.com (the one host that
+// has no TLS). Anything else is dropped.
+func (p *XboxCDN) trustedAssetURL(raw string) string {
+	raw = strings.TrimSpace(html.UnescapeString(raw))
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Hostname() == "" {
+		return ""
+	}
+	if !p.fetcher().hostAllowed(u.Hostname()) {
+		return ""
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		// Only the TLS-less legacy asset host (and loopback mocks).
+		if !strings.EqualFold(u.Hostname(), "download.xbox.com") && !isLoopbackHost(u.Hostname()) {
+			return ""
+		}
+	default:
+		return ""
+	}
+	u.Fragment = ""
+	return u.String()
+}
+
+const xboxCDNTestTitleID = "415608C3"
 
 func (p *XboxCDN) Test(ctx context.Context) error {
-	_, err := p.Lookup(ctx, Query{TitleID: "00000001"})
-	if err == ErrNotFound {
-		return nil
+	// Explicit operator action: bypass failure backoff so a recovered
+	// catalog can be re-enabled immediately.
+	_, err := p.queryCatalog(ctx, xboxCDNTestTitleID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			err = providerError(p.Name(), "catalog", KindUnavailable, "known title missing from catalog")
+		}
+		p.health.recordFailure(KindOf(err).String(), p.clock())
+		return err
 	}
-	return err
+	p.health.recordSuccess("")
+	return nil
 }
 
-var (
-	liveImageBlock = regexp.MustCompile(`(?is)<live:image[^>]*>(.*?)</live:image>`)
-	liveFileURL    = regexp.MustCompile(`(?is)<live:fileUrl[^>]*>\s*(https?://[^\s<]+)\s*</live:fileUrl>`)
-	liveRelType    = regexp.MustCompile(`(?is)<live:relationshipType[^>]*>\s*(\d+)\s*</live:relationshipType>`)
-)
+type xboxCDNFeed struct {
+	XMLName    xml.Name `xml:"feed"`
+	TotalItems int      `xml:"totalItems"`
+	Entries    []struct {
+		FullTitle   string `xml:"fullTitle"`
+		Description string `xml:"description"`
+		Developer   string `xml:"developer"`
+		Publisher   string `xml:"publisher"`
+		ReleaseDate string `xml:"releaseDate"`
+		TitleID     string `xml:"titleId"`
+		Images      []struct {
+			FileURL          string `xml:"fileUrl"`
+			RelationshipType string `xml:"relationshipType"`
+		} `xml:"images>image"`
+	} `xml:"entry"`
+}
 
-func (p *XboxCDN) Lookup(ctx context.Context, q Query) (Result, error) {
-	if !validTitleID(q.TitleID) {
-		return Result{}, ErrNotFound
-	}
-	titleID := strings.ToUpper(q.TitleID)
-	result := Result{ProviderRef: titleID}
-	result.Artwork = append(result.Artwork, ArtworkCandidate{
-		Kind: "cover", ProviderRef: titleID,
-		URL: fmt.Sprintf("%s/Catalog/Product/CoverArt/%s/%s/1", p.catalogBase(), titleID, p.locale()),
-	})
+// queryCatalog runs the FindGames query and parses the feed. ErrNotFound
+// means the catalog answered with totalItems=0 (title not in catalog);
+// other errors are typed unavailable/malformed/auth.
+func (p *XboxCDN) queryCatalog(ctx context.Context, titleID string) (Result, error) {
 	params := url.Values{}
 	add := func(name, value string) {
 		params.Add("Names", name)
@@ -241,218 +623,132 @@ func (p *XboxCDN) Lookup(ctx context.Context, q Query) (Result, error) {
 	for _, mediaType := range []string{"1", "21", "23", "37", "46"} {
 		add("MediaTypes", mediaType)
 	}
+	headers := http.Header{}
+	headers.Set("Accept", "application/atom+xml,text/xml")
 	body, _, err := p.fetcher().Fetch(ctx,
-		p.cdnBase()+"/Catalog/Catalog.asmx/Query?"+params.Encode(), imageHeaders(), maxJSONBytes)
-	if err != nil && err != ErrNotFound {
-		return Result{}, err
+		p.catalogBase()+"/Catalog/Catalog.asmx/Query?"+params.Encode(), headers, maxJSONBytes)
+	if err != nil {
+		return Result{}, withProvider(err, p.Name(), "catalog")
 	}
-	if err == nil {
-		for _, block := range liveImageBlock.FindAllSubmatch(body, 64) {
-			urlMatch := liveFileURL.FindSubmatch(block[1])
-			typeMatch := liveRelType.FindSubmatch(block[1])
-			if urlMatch == nil || typeMatch == nil {
-				continue
-			}
-			rel, _ := strconv.Atoi(string(typeMatch[1]))
-			kind := ""
-			switch rel {
-			case 15, 23:
-				kind = "icon"
-			case 25:
-				kind = "background"
-			case 27:
-				kind = "banner"
-			}
-			assetURL := strings.TrimSpace(string(urlMatch[1]))
-			if kind == "" || !p.fetcher().hostAllowed(hostOf(assetURL)) {
-				continue
-			}
-			result.Artwork = append(result.Artwork,
-				ArtworkCandidate{Kind: kind, URL: assetURL, ProviderRef: titleID})
+	var feed xboxCDNFeed
+	if xml.Unmarshal(body, &feed) != nil {
+		return Result{}, providerError(p.Name(), "catalog", KindMalformed, "catalog feed is not the expected XML")
+	}
+	if feed.TotalItems == 0 || len(feed.Entries) == 0 {
+		return Result{}, providerError(p.Name(), "catalog", KindNotFound, "")
+	}
+	entry := feed.Entries[0]
+	if entry.TitleID != "" {
+		if got := parseTitleIDValue(entry.TitleID); got != "" && got != titleID {
+			return Result{}, providerError(p.Name(), "catalog", KindMalformed, "catalog returned a different title")
 		}
 	}
+	result := Result{
+		CanonicalTitle: strings.TrimSpace(entry.FullTitle),
+		Description:    strings.TrimSpace(entry.Description),
+		Developer:      strings.TrimSpace(entry.Developer),
+		Publisher:      strings.TrimSpace(entry.Publisher),
+		ProviderRef:    titleID,
+	}
+	if date := strings.TrimSpace(entry.ReleaseDate); len(date) >= 10 {
+		result.ReleaseDate = date[:10]
+	}
+	// Relationship types: 33 box art (cover), 23/15 tile (icon),
+	// 25 background, 27 banner. Screenshots carry no type and are
+	// skipped. Large box art sorts before small.
+	type asset struct {
+		kind, url string
+		large     bool
+	}
+	var assets []asset
+	seen := map[string]bool{}
+	for _, img := range entry.Images {
+		kind := ""
+		switch strings.TrimSpace(img.RelationshipType) {
+		case "33":
+			kind = "cover"
+		case "15", "23":
+			kind = "icon"
+		case "25":
+			kind = "background"
+		case "27":
+			kind = "banner"
+		}
+		assetURL := p.trustedAssetURL(img.FileURL)
+		if kind == "" || assetURL == "" || seen[kind+"\x00"+assetURL] {
+			continue
+		}
+		seen[kind+"\x00"+assetURL] = true
+		assets = append(assets, asset{kind, assetURL, strings.Contains(assetURL, "boxartlg")})
+	}
+	sort.SliceStable(assets, func(a, b int) bool {
+		if assets[a].kind == "cover" && assets[b].kind == "cover" {
+			return assets[a].large && !assets[b].large
+		}
+		return false
+	})
+	for _, a := range assets {
+		result.Artwork = append(result.Artwork,
+			ArtworkCandidate{Kind: a.kind, URL: a.url, ProviderRef: titleID})
+	}
+	return result, nil
+}
+
+func (p *XboxCDN) Lookup(ctx context.Context, q Query) (Result, error) {
+	if !validTitleID(q.TitleID) {
+		return Result{}, providerError(p.Name(), "lookup", KindNotFound, "invalid title id")
+	}
+	titleID := strings.ToUpper(q.TitleID)
+	// The direct cover candidate is independent of the catalog query:
+	// it leads the artwork list and survives catalog failures.
+	direct := ArtworkCandidate{Kind: "cover", URL: p.directCoverURL(titleID), ProviderRef: titleID}
+
+	if p.health.inBackoff(p.clock()) {
+		result := Result{ProviderRef: titleID, Artwork: []ArtworkCandidate{direct}}
+		result.warn(WarnCatalogBackoff)
+		return result, nil
+	}
+	result, err := p.queryCatalog(ctx, titleID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// The catalog answered: this title is not in it. That is
+			// missing, not unavailable, and does not trip backoff.
+			p.health.recordSuccess("")
+			return Result{}, err
+		}
+		// Unavailable/malformed/auth: keep the direct cover, mark the
+		// result partial, and back off so batch refreshes stop
+		// hammering a dead legacy endpoint.
+		p.health.recordFailure(KindOf(err).String(), p.clock())
+		partial := Result{ProviderRef: titleID, Artwork: []ArtworkCandidate{direct}}
+		partial.warn(WarnCatalogFailed)
+		return partial, nil
+	}
+	p.health.recordSuccess("")
+	// Direct (large) cover first, then catalog assets, deduplicated.
+	merged := []ArtworkCandidate{direct}
+	seen := map[string]bool{direct.Kind + "\x00" + direct.URL: true}
+	for _, cand := range result.Artwork {
+		if seen[cand.Kind+"\x00"+cand.URL] {
+			continue
+		}
+		seen[cand.Kind+"\x00"+cand.URL] = true
+		merged = append(merged, cand)
+	}
+	result.Artwork = merged
 	return result, nil
 }
 
 func (p *XboxCDN) FetchArtwork(ctx context.Context, c ArtworkCandidate) ([]byte, error) {
-	body, _, err := p.fetcher().Fetch(ctx, c.URL, imageHeaders(), maxImageBytes)
-	return body, err
-}
-
-// ---- RomM ----------------------------------------------------------------
-// Operator-configured RomM instance (typically on the LAN, hence
-// AllowPrivate). Authentication is HTTP Basic when a username is set,
-// otherwise a Bearer token. Search uses RomM's /api/roms search_term
-// parameter; artwork paths are resolved against the configured base and
-// only that host is ever contacted.
-
-type RomM struct {
-	BaseURL  string
-	Username string
-	Secret   string
-	Fetcher  *Fetcher
-}
-
-func (p *RomM) Name() string { return "romm" }
-
-func (p *RomM) base() (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSuffix(strings.TrimSpace(p.BaseURL), "/"))
-	if err != nil || u.Hostname() == "" || u.User != nil ||
-		(u.Scheme != "http" && u.Scheme != "https") || u.RawQuery != "" || u.Fragment != "" {
-		return nil, ErrUntrusted
+	assetURL := p.trustedAssetURL(c.URL)
+	if assetURL == "" {
+		return nil, providerError(p.Name(), "artwork", KindUntrusted, "artwork host is not an allowlisted Xbox host")
 	}
-	return u, nil
-}
-
-func (p *RomM) fetcher() (*Fetcher, error) {
-	if p.Fetcher != nil {
-		return p.Fetcher, nil
-	}
-	u, err := p.base()
+	body, _, err := p.fetcher().Fetch(ctx, assetURL, imageHeaders(), maxImageBytes)
 	if err != nil {
-		return nil, err
+		return nil, withProvider(err, p.Name(), "artwork")
 	}
-	return &Fetcher{
-		AllowedHosts: []string{u.Hostname()},
-		AllowPrivate: true,
-		AllowHTTP:    true,
-	}, nil
-}
-
-func (p *RomM) headers(json bool) http.Header {
-	h := imageHeaders()
-	if json {
-		h = jsonHeaders()
-	}
-	if p.Secret != "" {
-		if p.Username != "" {
-			h.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(
-				[]byte(p.Username+":"+p.Secret)))
-		} else {
-			h.Set("Authorization", "Bearer "+p.Secret)
-		}
-	}
-	return h
-}
-
-func (p *RomM) Test(ctx context.Context) error {
-	u, err := p.base()
-	if err != nil {
-		return err
-	}
-	f, err := p.fetcher()
-	if err != nil {
-		return err
-	}
-	_, _, err = f.Fetch(ctx, u.String()+"/api/platforms", p.headers(true), maxJSONBytes)
-	return err
-}
-
-type rommRom struct {
-	ID             json.Number `json:"id"`
-	Name           string      `json:"name"`
-	Summary        string      `json:"summary"`
-	PathCoverLarge string      `json:"path_cover_large"`
-	PathCoverSmall string      `json:"path_cover_small"`
-	URLCover       string      `json:"url_cover"`
-	Metadatum      *struct {
-		Genres    []string `json:"genres"`
-		Companies []string `json:"companies"`
-	} `json:"metadatum"`
-}
-
-func (p *RomM) Lookup(ctx context.Context, q Query) (Result, error) {
-	u, err := p.base()
-	if err != nil {
-		return Result{}, err
-	}
-	f, err := p.fetcher()
-	if err != nil {
-		return Result{}, err
-	}
-	term := strings.TrimSpace(q.Name)
-	if term == "" {
-		term = q.TitleID
-	}
-	if term == "" {
-		return Result{}, ErrNotFound
-	}
-	search := u.String() + "/api/roms?search_term=" + url.QueryEscape(term) + "&limit=25"
-	body, _, err := f.Fetch(ctx, search, p.headers(true), maxJSONBytes)
-	if err != nil {
-		return Result{}, err
-	}
-	var roms []rommRom
-	var wrapped struct {
-		Items []rommRom `json:"items"`
-	}
-	if json.Unmarshal(body, &wrapped) == nil && wrapped.Items != nil {
-		roms = wrapped.Items
-	} else if json.Unmarshal(body, &roms) != nil {
-		return Result{}, ErrMalformed
-	}
-	if len(roms) == 0 {
-		return Result{}, ErrNotFound
-	}
-	// Prefer an exact normalized-name match; a lone result is accepted,
-	// anything else is ambiguous and must not guess.
-	chosen := -1
-	for i, rom := range roms {
-		if normalizeName(rom.Name) == normalizeName(term) && term != q.TitleID {
-			chosen = i
-			break
-		}
-	}
-	if chosen < 0 {
-		if len(roms) != 1 {
-			return Result{}, ErrNotFound
-		}
-		chosen = 0
-	}
-	rom := roms[chosen]
-	result := Result{
-		CanonicalTitle: strings.TrimSpace(rom.Name),
-		Description:    strings.TrimSpace(rom.Summary),
-		ProviderRef:    rom.ID.String(),
-	}
-	if rom.Metadatum != nil && len(rom.Metadatum.Companies) > 0 {
-		result.Publisher = rom.Metadatum.Companies[0]
-	}
-	resolve := func(raw string) string {
-		if raw == "" {
-			return ""
-		}
-		ref, err := url.Parse(raw)
-		if err != nil {
-			return ""
-		}
-		abs := u.ResolveReference(ref)
-		if !strings.EqualFold(abs.Hostname(), u.Hostname()) {
-			return "" // artwork must come from the configured RomM host
-		}
-		return abs.String()
-	}
-	if cover := resolve(firstNonEmpty(rom.PathCoverLarge, rom.URLCover)); cover != "" {
-		result.Artwork = append(result.Artwork,
-			ArtworkCandidate{Kind: "cover", URL: cover, ProviderRef: rom.ID.String()})
-	}
-	if icon := resolve(rom.PathCoverSmall); icon != "" {
-		result.Artwork = append(result.Artwork,
-			ArtworkCandidate{Kind: "icon", URL: icon, ProviderRef: rom.ID.String()})
-	}
-	if result.CanonicalTitle == "" && len(result.Artwork) == 0 {
-		return Result{}, ErrNotFound
-	}
-	return result, nil
-}
-
-func (p *RomM) FetchArtwork(ctx context.Context, c ArtworkCandidate) ([]byte, error) {
-	f, err := p.fetcher()
-	if err != nil {
-		return nil, err
-	}
-	body, _, err := f.Fetch(ctx, c.URL, p.headers(false), maxImageBytes)
-	return body, err
+	return body, nil
 }
 
 func firstNonEmpty(values ...string) string {
@@ -470,4 +766,12 @@ func hostOf(raw string) string {
 		return ""
 	}
 	return u.Hostname()
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
 }
