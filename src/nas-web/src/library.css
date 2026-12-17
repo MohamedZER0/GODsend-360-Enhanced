@@ -133,7 +133,7 @@
 }
 .lib-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(218px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
   gap: 16px;
 }
 .lib-grid .lib-item {
@@ -146,8 +146,10 @@
 .lib-grid .lib-flags {
   width: 100%;
 }
+/* Xbox 360 covers are portrait (about 5:7); contain, never stretch or crop. */
 .lib-art {
-  aspect-ratio: 1.85;
+  aspect-ratio: 5 / 7;
+  background: var(--soft);
   width: calc(100% + 28px);
   margin: 0 -14px 5px;
   overflow: hidden;
@@ -337,19 +339,44 @@
   }
 }
 .lib-mode span { color: var(--muted); font-size: 13px; }
-.lib-art-img img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.lib-art-img img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .lib-hero { position: relative; display: flex; gap: 16px; align-items: flex-start; margin: 14px 0; overflow: hidden; border-radius: 9px; }
 .lib-hero-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: .35; }
-.lib-hero-cover { position: relative; width: 140px; max-width: 40%; border-radius: 6px; }
+.lib-hero-cover { position: relative; width: 140px; max-width: 40%; aspect-ratio: 5 / 7; object-fit: contain; background: var(--soft); border-radius: 6px; }
 .lib-hero > div { position: relative; min-width: 0; }
 .lib-edit-name, .lib-art-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; margin: 14px 0; }
 .lib-edit-name label { display: grid; gap: 6px; flex: 1 1 240px; color: var(--muted); font-size: 13px; }
 .lib-import { display: inline-flex; gap: 8px; align-items: center; }
 .lib-art-thumbs { display: flex; gap: 10px; flex-wrap: wrap; }
 .lib-art-thumbs button { display: grid; gap: 6px; width: 110px; height: auto; padding: 8px; text-align: left; }
-.lib-art-thumbs img { width: 100%; aspect-ratio: 1.4; object-fit: cover; border-radius: 4px; }
+.lib-art-thumbs img { width: 100%; aspect-ratio: 5 / 7; object-fit: contain; background: var(--soft); border-radius: 4px; }
 .lib-art-thumbs small { color: var(--muted); }
 .lib-edition { border-top: 1px solid var(--line); padding: 8px 0; }
 .provider-form { border-top: 1px solid var(--line); padding: 12px 0; display: grid; gap: 10px; }
 .provider-form label { display: grid; gap: 6px; }
 .provider-form label:has(input[type='checkbox']) { display: flex; align-items: center; gap: 8px; }
+
+.lib button.lib-item.lib-selected { border-color: var(--accent); background-color: var(--selected); }
+.lib-flags span.lib-selected-flag { color: var(--accent); background: var(--selected); }
+.artwork-jobs { margin-bottom: 14px; }
+.artwork-jobs > p { color: var(--muted); font-size: 13px; line-height: 1.55; margin-top: 6px; }
+.artwork-job-start { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-top: 12px; }
+.artwork-job-start label { display: grid; gap: 6px; color: var(--muted); font-size: 13px; }
+.artwork-job-start label.artwork-job-force { display: flex; align-items: center; gap: 8px; min-height: 38px; }
+.artwork-job-start :is(select, button) { min-height: 38px; }
+.artwork-job-status { margin-top: 14px; display: grid; gap: 8px; font-size: 13px; }
+.artwork-job-status p { color: var(--muted); line-height: 1.55; }
+.artwork-job-status p b { color: var(--text); }
+.artwork-job-progress { height: 10px; border-radius: 5px; background: var(--soft); overflow: hidden; }
+.artwork-job-progress span { display: block; height: 100%; background: var(--accent); transition: width .4s ease; }
+.artwork-job-partial { color: #edb75f !important; }
+.artwork-job-failures ul { margin: 6px 0; padding-left: 18px; color: var(--muted); line-height: 1.6; }
+.artwork-job-failures h3 { margin: 8px 0 0; font-size: 14px; }
+.provider-health { border: 1px solid #efae4355; background: #efae4317; border-radius: 9px; padding: 12px 14px; margin-top: 14px; }
+.provider-health h3 { margin: 0 0 6px; font-size: 14px; }
+.provider-health p, .provider-health-note { color: #edb75f; font-size: 13px; line-height: 1.55; }
+.provider-priority { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.provider-priority li { display: flex; align-items: center; gap: 8px; }
+.provider-priority li span { flex: 1; min-width: 0; }
+.provider-priority button { padding: 0; width: 32px; min-height: 32px; display: grid; place-items: center; }
+.provider-form label:has(input[type='checkbox']) { justify-content: flex-start; text-align: left; }

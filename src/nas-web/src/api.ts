@@ -49,7 +49,7 @@ export const messages: Record<string, string> = {
   invalid_password: 'Use a different password of at least 12 characters.',
   rate_limited: 'Too many attempts. Wait a minute before trying again.',
   auth_unavailable: 'Administrator access is unavailable. Check the local configuration.',
-  busy: 'Another scan is already running.',
+  busy: 'Another job is already running. Wait for it to finish or pause it first.',
   unavailable: 'Library unavailable. The previous catalog was kept.',
   mount_changed: 'Mount changed. Confirm the replacement before scanning.',
   empty_inventory: 'No packages found. Confirm an empty library before scanning.',
@@ -61,6 +61,17 @@ export const messages: Record<string, string> = {
   invalid_provider_config: 'Check the provider configuration.',
   invalid_artwork: 'Artwork must be a JPEG or PNG image within size limits.',
   invalid_title: 'Invalid Title ID.',
+  invalid_collection: 'Unknown collection filter.',
+  invalid_filter: 'Check the library filters.',
+  provider_unavailable:
+    'A metadata provider is unavailable (it may be discontinued or unreachable). Other enabled providers still run.',
+  malformed_response: 'A metadata provider returned a malformed response.',
+  not_found: 'Not found at any enabled provider.',
+  artwork_job_busy: 'Another artwork job is already running.',
+  job_busy: 'Another artwork job is already running.',
+  invalid_job_mode: 'Unknown artwork job mode.',
+  invalid_transition: 'That job action is not available in its current state.',
+  title_not_found: 'A selected title is not in the catalog.',
 }
 let token = ''
 export function session(s: Session) {

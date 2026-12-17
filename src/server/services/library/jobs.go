@@ -34,6 +34,16 @@ type Jobs struct {
 	cancel   context.CancelFunc
 	closed   bool
 	wg       sync.WaitGroup
+	// onScanComplete, when set, runs in its own goroutine after a scan
+	// commits successfully (used for opt-in auto-retrieve-missing).
+	onScanComplete func()
+}
+
+// SetScanCompleteHook registers a callback for successful scan completion.
+func (j *Jobs) SetScanCompleteHook(fn func()) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.onScanComplete = fn
 }
 
 // NewJobs requires exclusive ownership of the service data directory. Only
@@ -128,6 +138,12 @@ func (j *Jobs) run(ctx context.Context, job ScanJob, o Options) {
 	}
 	_, err := j.index.scanLocked(ctx, o, &job)
 	if err == nil {
+		j.mu.Lock()
+		hook := j.onScanComplete
+		j.mu.Unlock()
+		if hook != nil {
+			go hook()
+		}
 		return
 	}
 	status, code := "failed", "scan_failed"

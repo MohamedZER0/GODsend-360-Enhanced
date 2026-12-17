@@ -60,7 +60,7 @@ with sqlite3.connect("data/backup/catalog.sqlite") as db:
     assert db.execute("pragma integrity_check").fetchone() == ("ok",)
     assert db.execute("select count(*) from packages").fetchone() == (1,)
 with sqlite3.connect(root + "/catalog.sqlite") as db:
-    db.executescript("drop table scan_jobs; drop table title_metadata; drop table package_metadata; drop table provider_config; drop table app_settings; drop table artwork; pragma user_version=2;")
+    db.executescript("drop table scan_jobs; drop table title_metadata; drop table package_metadata; drop table provider_config; drop table app_settings; drop table artwork; drop table metadata_job_items; drop table metadata_jobs; pragma user_version=2;")
 PY
 compose up -d --wait --wait-timeout 90
 check upgrade

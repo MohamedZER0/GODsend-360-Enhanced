@@ -135,6 +135,24 @@ func TestLibrary5ARoutes(t *testing.T) {
 	// Fixed-host providers cannot be repointed.
 	do("POST", "/providers/xboxunity", `{"enabled":true,"baseUrl":"https://evil.example"}`, 400)
 	do("POST", "/providers/romm", `{"enabled":false,"baseUrl":"","username":"","clearSecret":true}`, 200)
+	// Legacy HTTP artwork opt-in: off by default, Xbox CDN only, persisted.
+	w = do("GET", "/providers", "", 200)
+	if strings.Contains(w.Body.String(), `"allowLegacyHttpArtwork":true`) {
+		t.Fatalf("legacy HTTP artwork on by default: %s", w.Body.String())
+	}
+	w = do("POST", "/providers/xbox-cdn", `{"enabled":true,"allowLegacyHttpArtwork":true}`, 200)
+	if !strings.Contains(w.Body.String(), `"allowLegacyHttpArtwork":true`) {
+		t.Fatalf("legacy HTTP opt-in not saved: %s", w.Body.String())
+	}
+	w = do("POST", "/providers/romm", `{"enabled":false,"allowLegacyHttpArtwork":true}`, 200)
+	if strings.Contains(w.Body.String(), `"allowLegacyHttpArtwork":true`) {
+		t.Fatalf("legacy HTTP opt-in leaked to romm: %s", w.Body.String())
+	}
+	w = do("GET", "/providers", "", 200)
+	if !strings.Contains(w.Body.String(), `"allowLegacyHttpArtwork":true`) {
+		t.Fatalf("legacy HTTP opt-in not persisted: %s", w.Body.String())
+	}
+	do("POST", "/providers/xbox-cdn", `{"enabled":false,"allowLegacyHttpArtwork":false}`, 200)
 
 	// Local artwork import, selection and serving.
 	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
