@@ -51,10 +51,33 @@ Sizing guidance:
   ISOs are full disc-size images, so budget more for that route.
 - Every job runs free-space prechecks for the workspace and output
   areas before starting an item and fails that item with a clear error
-  instead of filling a volume.
-- Outputs are never overwritten. A name conflict is reported in the
-  plan and the item is refused; rename or remove the existing output
-  outside the service if you want to redo a conversion.
+  instead of filling a volume. When `/workspace` and `/output` share
+  one underlying storage pool (detected by filesystem identity;
+  unknown identity is treated as shared), the checks are combined:
+  concurrent workspace working sets, intermediate images, the
+  destination staging copy and all accumulated outputs are summed
+  against the pool's free space once, instead of each side passing
+  separately and exhausting the pool mid-job. Estimates are
+  conservative approximations, so keep headroom beyond the checks.
+- Outputs are never overwritten, merged into, or renamed around. A
+  name conflict is reported in the plan, rechecked at publish time,
+  and the item is refused with a typed conflict; rename or remove
+  the existing output outside the service if you want to redo a
+  conversion.
+- Publication is staged on the destination filesystem: the result
+  is assembled and fsynced in a `.godsend-publish-*` staging
+  directory in the destination parent, then renamed into place
+  without replacing anything (`renameat2` `RENAME_NOREPLACE` on
+  Linux). An interrupted publish therefore never leaves a partial
+  directory under the final name; orphaned staging is removed at
+  startup. GOD packages publish the `.data` directory first and the
+  header last as the commit marker, with an exclusive marker file
+  letting recovery roll back an orphaned `.data` (user files without
+  the marker are never touched). The intended output is recorded in
+  the database before publication, so a crash between the rename
+  and the inventory insert is reconciled at startup: a complete
+  output gains its inventory entry, a missing one clears the intent
+  for a clean retry.
 
 ## Conversion matrix
 

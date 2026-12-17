@@ -29,6 +29,9 @@ type ConversionEngine struct {
 	resolve func(ctx context.Context) (CompressatoriumClient, error)
 	opts    ConversionEngineOptions
 
+	// publishFault is a test seam simulating crashes mid-publish.
+	publishFault func(stage string) error
+
 	mu       sync.Mutex
 	activeID int64
 	cancel   context.CancelFunc
@@ -46,6 +49,9 @@ type ConversionEngineOptions struct {
 	DownloadsDir string // default /downloads; imports live under it
 	// FreeBytes is a test seam overriding statfs.
 	FreeBytes func(dir string) (int64, bool)
+	// DeviceID is a test seam overriding filesystem identity lookup,
+	// used to detect workspace/output sharing one storage pool.
+	DeviceID func(dir string) (string, bool)
 	// PollInterval is the Compressatorium status poll cadence.
 	PollInterval time.Duration
 }
@@ -66,6 +72,8 @@ func NewConversionEngine(idx *Index, resolve func(ctx context.Context) (Compress
 			return nil, err
 		}
 	}
+	e.removeStalePublish()
+	e.reconcilePublished(ctx)
 	e.removeStaleTemps()
 	return e, nil
 }
@@ -124,6 +132,81 @@ func (e *ConversionEngine) checkSpace(dir string, needed int64, unavailable erro
 		return unavailable
 	}
 	if needed > 0 && known && free < needed+conversionSpaceMargin {
+		return ErrConversionInsufficientSpace
+	}
+	return nil
+}
+
+// sameStoragePool reports whether workspace and output live on one
+// filesystem. Unknown identity is treated as shared: combined
+// accounting is the conservative assumption.
+func (e *ConversionEngine) sameStoragePool() bool {
+	id := func(dir string) (string, bool) {
+		if e.opts.DeviceID != nil {
+			return e.opts.DeviceID(dir)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return "", false
+		}
+		dev := deviceID(info)
+		return dev, dev != ""
+	}
+	workspace, workspaceOK := id(e.opts.WorkspaceDir)
+	output, outputOK := id(e.opts.OutputDir)
+	if !workspaceOK || !outputOK {
+		return true
+	}
+	return workspace == output
+}
+
+// conversionPeak estimates peak bytes held in workspace and output
+// for one item. Intermediate images coexist with the result in the
+// workspace (extracted-to-GOD builds an XISO first; ZAR stages a
+// full ISO copy next to the archive), and publication copies across
+// mounts while the workspace original still exists, so the output
+// staging copy is additional to the workspace bytes.
+func conversionPeak(route ConversionRoute, estimated, sourceSize int64) (workspace, output int64) {
+	workspace, output = estimated, estimated
+	switch route {
+	case RouteXEXToGOD:
+		workspace = 2 * estimated
+	case RouteISOToZAR:
+		workspace = sourceSize + estimated
+	}
+	return workspace, output
+}
+
+// checkConversionSpace validates workspace and output requirements.
+// On one shared pool the requirements are summed against the pool's
+// free space once: checking each side separately would let a job
+// start that exhausts the pool midway, because completed outputs
+// accumulate while later items still need workspace and a staging
+// copy. On separate pools each side is checked against its own.
+func (e *ConversionEngine) checkConversionSpace(workspaceNeed, outputNeed int64) error {
+	workspaceOK, workspaceFree, workspaceKnown := e.dirStatus(e.opts.WorkspaceDir)
+	if !workspaceOK {
+		return ErrConversionWorkspaceUnavailable
+	}
+	outputOK, outputFree, outputKnown := e.dirStatus(e.opts.OutputDir)
+	if !outputOK {
+		return ErrConversionOutputUnavailable
+	}
+	if e.sameStoragePool() {
+		known := workspaceKnown || outputKnown
+		free := workspaceFree
+		if outputKnown && (!workspaceKnown || outputFree < free) {
+			free = outputFree
+		}
+		if known && free < workspaceNeed+outputNeed+conversionSpaceMargin {
+			return ErrConversionInsufficientSpace
+		}
+		return nil
+	}
+	if workspaceKnown && workspaceFree < workspaceNeed+conversionSpaceMargin {
+		return ErrConversionInsufficientSpace
+	}
+	if outputKnown && outputFree < outputNeed+conversionSpaceMargin {
 		return ErrConversionInsufficientSpace
 	}
 	return nil
@@ -298,6 +381,14 @@ func (e *ConversionEngine) probeItem(ctx context.Context, item Item) (Conversion
 // persists the job and launches it. A plan conflict rejects the job:
 // existing outputs are never overwritten.
 func (e *ConversionEngine) Start(ctx context.Context, packageIDs []int64, route ConversionRoute, verify bool) (ConversionJob, error) {
+	// Recover orphaned publish staging before planning, but never
+	// while a job is publishing.
+	e.mu.Lock()
+	idle := e.activeID == 0
+	e.mu.Unlock()
+	if idle {
+		e.removeStalePublish()
+	}
 	plan, err := e.Plan(ctx, packageIDs, route)
 	if err != nil {
 		return ConversionJob{}, err
@@ -317,21 +408,20 @@ func (e *ConversionEngine) Start(ctx context.Context, packageIDs []int64, route 
 	if err := e.validateRunnable(ctx, route, settings); err != nil {
 		return ConversionJob{}, err
 	}
-	// Space: output must hold every result; workspace must hold the
-	// largest concurrent working set.
-	estimates := make([]int64, len(plan.Items))
+	// Space: output must hold every result (they accumulate);
+	// workspace must hold the largest concurrent working set,
+	// including intermediate images. When both share one pool the
+	// two requirements are summed (see checkConversionSpace).
+	workspacePeaks := make([]int64, len(plan.Items))
 	for n, item := range plan.Items {
-		estimates[n] = item.EstimatedBytes
+		workspacePeaks[n], _ = conversionPeak(route, item.EstimatedBytes, item.EstimatedBytes)
 	}
-	slices.Sort(estimates)
+	slices.Sort(workspacePeaks)
 	var workspaceNeed int64
-	for n := 0; n < settings.EffectiveConcurrency() && n < len(estimates); n++ {
-		workspaceNeed += estimates[len(estimates)-1-n]
+	for n := 0; n < settings.EffectiveConcurrency() && n < len(workspacePeaks); n++ {
+		workspaceNeed += workspacePeaks[len(workspacePeaks)-1-n]
 	}
-	if err := e.checkSpace(e.opts.WorkspaceDir, workspaceNeed, ErrConversionWorkspaceUnavailable); err != nil {
-		return ConversionJob{}, err
-	}
-	if err := e.checkSpace(e.opts.OutputDir, plan.TotalEstimatedBytes, ErrConversionOutputUnavailable); err != nil {
+	if err := e.checkConversionSpace(workspaceNeed, plan.TotalEstimatedBytes); err != nil {
 		return ConversionJob{}, err
 	}
 
@@ -565,7 +655,7 @@ func (e *ConversionEngine) RetryFailed(ctx context.Context, id int64) (Conversio
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `UPDATE conversion_job_items
-	 SET status='pending',bytes_done=0,speed_bps=0,error_kind='',error_message='',updated_ms=?
+	 SET status='pending',bytes_done=0,speed_bps=0,error_kind='',error_message='',output_name='',output_size=0,output_format='',sha256='',updated_ms=?
 	 WHERE job_id=? AND status='failed'`, tuNowMS(), id); err != nil {
 		return ConversionJob{}, err
 	}
@@ -674,7 +764,7 @@ func (e *ConversionEngine) claim(ctx context.Context, jobID int64) (ConversionJo
 	var item ConversionJobItem
 	item.JobID = jobID
 	err := e.idx.db.QueryRowContext(ctx, `UPDATE conversion_job_items
-	 SET status='running',attempts=attempts+1,bytes_done=0,speed_bps=0,updated_ms=?
+	 SET status='running',attempts=attempts+1,bytes_done=0,speed_bps=0,output_name='',output_size=0,output_format='',sha256='',updated_ms=?
 	 WHERE id=(SELECT id FROM conversion_job_items
 	  WHERE job_id=? AND status='pending' ORDER BY id LIMIT 1)
 	 RETURNING id,package_id,route,name,title_id,media_id,disc,discs,edition,source_name,source_kind,bytes_total,attempts`,
@@ -758,12 +848,9 @@ func (e *ConversionEngine) processItem(ctx context.Context, job ConversionJob, i
 		e.failItem(item, "source_unavailable")
 		return
 	}
-	if err := e.checkSpace(e.opts.WorkspaceDir, item.BytesTotal, ErrConversionWorkspaceUnavailable); err != nil {
+	workspacePeak, outputPeak := conversionPeak(route, item.BytesTotal, catalog.Size)
+	if err := e.checkConversionSpace(workspacePeak, outputPeak); err != nil {
 		e.failItem(item, spaceErrorKind(err, "workspace_unavailable"))
-		return
-	}
-	if err := e.checkSpace(e.opts.OutputDir, item.BytesTotal, ErrConversionOutputUnavailable); err != nil {
-		e.failItem(item, spaceErrorKind(err, "output_unavailable"))
 		return
 	}
 	workRoot, err := ensureSafeSubdir(e.opts.WorkspaceDir, "conversion",
@@ -822,8 +909,23 @@ func (e *ConversionEngine) processItem(ctx context.Context, job ConversionJob, i
 		// count as verified.
 		verified = result.Format != FormatZAR
 	}
+	// Record the publish intent before anything appears in the
+	// output area, so a crash between the atomic rename and the
+	// inventory insert can be reconciled honestly at startup
+	// instead of leaving a complete output nobody recorded.
+	intentName := publishIntentName(result)
+	_, _ = e.idx.db.ExecContext(context.Background(), `UPDATE conversion_job_items
+	 SET title_id=?,media_id=?,disc=?,discs=?,output_name=?,output_size=?,
+	 output_format=?,sha256=?,updated_ms=? WHERE id=?`,
+		result.TitleID, result.MediaID, result.Disc, result.Discs, intentName,
+		result.SizeBytes, string(result.Format), result.SHA256, tuNowMS(), item.ID)
 	outputName, err := e.publishOutput(workRoot, result)
 	if err != nil {
+		// Publication did not complete; the intent must not later be
+		// mistaken for a published output.
+		_, _ = e.idx.db.ExecContext(context.Background(), `UPDATE conversion_job_items
+		 SET output_name='',output_size=0,output_format='',sha256='',updated_ms=? WHERE id=?`,
+			tuNowMS(), item.ID)
 		if ctx.Err() != nil {
 			e.abortedItem(job, item)
 			return
@@ -900,9 +1002,38 @@ var ErrConversionOutputConflict = errors.New("library: output already exists")
 
 // ---- Publishing outputs ----------------------------------------------------
 
-// publishOutput moves a conversion result from the workspace temp dir
-// into the output area without ever overwriting. Collisions get a
-// unique numeric suffix (GOD header/.data pairs move together).
+// publishStagingPrefix marks destination-side staging directories.
+// They live in the destination parent (same filesystem as the final
+// output) and are removed by recovery when orphaned; a staging
+// directory is never a completed conversion.
+const publishStagingPrefix = ".godsend-publish-"
+
+// publishIntentName is the deterministic final output path relative
+// to the output root for a result, recorded before publication.
+func publishIntentName(result ConversionResult) string {
+	if result.Format == FormatGOD {
+		return result.OutputPath
+	}
+	return strings.Split(result.OutputPath, "/")[0]
+}
+
+// publishOutput publishes a conversion result into the output area
+// atomically and fail-closed:
+//
+//   - The result is first moved/copied into a staging directory in
+//     the destination parent, on the destination filesystem, and
+//     fsynced there. An interruption leaves only that staging
+//     directory, which recovery removes; a partial tree never
+//     appears under the final name.
+//   - The staged payload is then renamed into place with
+//     renameNoReplace. An existing file or directory with the final
+//     name is a typed conflict: outputs are never merged into,
+//     suffixed around, or replaced over an existing output.
+//   - GOD packages publish the .data directory first and the header
+//     last; the header is the commit marker. A marker file claimed
+//     with O_EXCL lets recovery distinguish our orphaned .data from
+//     a user's and roll it back.
+//
 // Returns the primary output path relative to the output root.
 func (e *ConversionEngine) publishOutput(workRoot string, result ConversionResult) (string, error) {
 	if ok, _, _ := e.dirStatus(e.opts.OutputDir); !ok {
@@ -915,19 +1046,43 @@ func (e *ConversionEngine) publishOutput(workRoot string, result ConversionResul
 	if result.Format == FormatGOD {
 		return e.publishGOD(workRoot, primary)
 	}
-	// Single file or extracted folder at the top level.
 	top := strings.Split(primary, "/")[0]
 	src := filepath.Join(workRoot, top)
 	info, err := os.Lstat(src)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 {
 		return "", convErr(ConvErrOutputInvalid, "conversion output is missing")
 	}
-	name := uniqueOutputName(e.opts.OutputDir, top, info.IsDir())
-	if err := moveTree(src, filepath.Join(e.opts.OutputDir, name)); err != nil {
+	dest := filepath.Join(e.opts.OutputDir, top)
+	if _, err := os.Lstat(dest); err == nil {
+		return "", ErrConversionOutputConflict
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", convWrap(ConvErrIO, err, "stat output destination")
+	}
+	staging, err := os.MkdirTemp(e.opts.OutputDir, publishStagingPrefix)
+	if err != nil {
+		return "", convWrap(ConvErrIO, err, "create publish staging")
+	}
+	defer os.RemoveAll(staging)
+	if err := moveTree(src, filepath.Join(staging, top)); err != nil {
 		return "", err
 	}
+	if err := syncTree(filepath.Join(staging, top)); err != nil {
+		return "", err
+	}
+	syncDir(staging)
+	if e.publishFault != nil {
+		if err := e.publishFault("staged"); err != nil {
+			return "", err
+		}
+	}
+	if err := renameNoReplace(filepath.Join(staging, top), dest); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return "", ErrConversionOutputConflict
+		}
+		return "", convWrap(ConvErrIO, err, "publish conversion output")
+	}
 	syncDir(e.opts.OutputDir)
-	return name, nil
+	return top, nil
 }
 
 func (e *ConversionEngine) publishGOD(workRoot, headerRel string) (string, error) {
@@ -948,35 +1103,271 @@ func (e *ConversionEngine) publishGOD(workRoot, headerRel string) (string, error
 		return "", ErrConversionOutputUnavailable
 	}
 	name := parts[2]
-	for n := 1; ; n++ {
-		candidate := name
-		if n > 1 {
-			candidate = fmt.Sprintf("%s-%d", name, n)
+	destHeader := filepath.Join(destDir, name)
+	destData := destHeader + ".data"
+	for _, dest := range []string{destHeader, destData} {
+		if _, err := os.Lstat(dest); err == nil {
+			return "", ErrConversionOutputConflict
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return "", convWrap(ConvErrIO, err, "stat output destination")
 		}
-		if _, err := os.Lstat(filepath.Join(destDir, candidate)); errors.Is(err, fs.ErrNotExist) {
-			if _, err := os.Lstat(filepath.Join(destDir, candidate+".data")); errors.Is(err, fs.ErrNotExist) {
-				name = candidate
-				break
-			}
-		}
-		if n > 100 {
+	}
+	// Claim the publish with an exclusive marker so recovery can
+	// tell our partial pair from a user's files, and a concurrent
+	// publish of the same name fails closed.
+	markerPath := filepath.Join(destDir, publishStagingPrefix+name+".marker")
+	marker, err := os.OpenFile(markerPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
 			return "", ErrConversionOutputConflict
 		}
+		return "", convWrap(ConvErrIO, err, "claim GOD publish")
 	}
-	// Data directory first, then the header: a crash between the two
-	// leaves an orphan .data dir, never a header without segments.
-	if err := moveTree(srcData, filepath.Join(destDir, name+".data")); err != nil {
+	_ = marker.Sync()
+	_ = marker.Close()
+	syncDir(destDir)
+	committed := false
+	defer func() {
+		if committed {
+			_ = os.Remove(markerPath)
+			syncDir(destDir)
+		}
+	}()
+	staging, err := os.MkdirTemp(destDir, publishStagingPrefix)
+	if err != nil {
+		_ = os.Remove(markerPath)
+		return "", convWrap(ConvErrIO, err, "create publish staging")
+	}
+	defer os.RemoveAll(staging)
+	if err := moveTree(srcData, filepath.Join(staging, name+".data")); err != nil {
+		_ = os.Remove(markerPath)
 		return "", err
 	}
-	if err := moveTree(srcHeader, filepath.Join(destDir, name)); err != nil {
+	if err := moveTree(srcHeader, filepath.Join(staging, name)); err != nil {
+		_ = os.Remove(markerPath)
 		return "", err
+	}
+	if err := syncTree(staging); err != nil {
+		_ = os.Remove(markerPath)
+		return "", err
+	}
+	syncDir(staging)
+	if e.publishFault != nil {
+		if err := e.publishFault("staged"); err != nil {
+			_ = os.Remove(markerPath)
+			return "", err
+		}
+	}
+	// Data first, header last: the header rename is the commit
+	// point. Before it, only an orphan .data can exist, and the
+	// marker identifies it as ours for rollback/recovery.
+	if err := renameNoReplace(filepath.Join(staging, name+".data"), destData); err != nil {
+		_ = os.Remove(markerPath)
+		if errors.Is(err, fs.ErrExist) {
+			return "", ErrConversionOutputConflict
+		}
+		return "", convWrap(ConvErrIO, err, "publish GOD data")
 	}
 	syncDir(destDir)
-	return parts[0] + "/" + parts[1] + "/" + name, nil
+	if e.publishFault != nil {
+		if err := e.publishFault("god-data-renamed"); err != nil {
+			e.rollbackGODData(destData, markerPath)
+			return "", err
+		}
+	}
+	if err := renameNoReplace(filepath.Join(staging, name), destHeader); err != nil {
+		e.rollbackGODData(destData, markerPath)
+		if errors.Is(err, fs.ErrExist) {
+			return "", ErrConversionOutputConflict
+		}
+		return "", convWrap(ConvErrIO, err, "publish GOD header")
+	}
+	committed = true
+	syncDir(destDir)
+	return headerRel, nil
 }
 
-// uniqueOutputName picks a collision-free top-level name, suffixing
-// before the extension for files and at the end for folders.
+// rollbackGODData removes a .data directory we just published when
+// the header commit failed. If removal fails the marker stays, so
+// startup recovery can finish the rollback.
+func (e *ConversionEngine) rollbackGODData(destData, markerPath string) {
+	if err := os.RemoveAll(destData); err == nil {
+		_ = os.Remove(markerPath)
+		syncDir(filepath.Dir(destData))
+	}
+}
+
+// syncTree fsyncs every regular file and directory in a staged tree
+// so the rename that publishes it is durable.
+func syncTree(root string) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return convErr(ConvErrOutputInvalid, "refusing to publish a symlink")
+		}
+		if d.IsDir() {
+			syncDir(p)
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return convErr(ConvErrOutputInvalid, "refusing to publish a special file")
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return convWrap(ConvErrIO, err, "open staged output")
+		}
+		syncErr := f.Sync()
+		_ = f.Close()
+		if syncErr != nil {
+			return convWrap(ConvErrIO, syncErr, "sync staged output")
+		}
+		return nil
+	})
+}
+
+// removeStalePublish recovers destination-side publish staging left
+// by an interrupted process: staging directories are deleted, and a
+// GOD marker whose header never landed rolls back its orphan .data.
+// A marker beside a landed header is simply cleared. Only plain
+// entries with our naming scheme are touched; symlinks are never
+// followed and user files without our marker are never removed.
+func (e *ConversionEngine) removeStalePublish() {
+	if ok, _, _ := e.dirStatus(e.opts.OutputDir); !ok {
+		return
+	}
+	cleanDir := func(dir string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.HasPrefix(name, publishStagingPrefix) ||
+				entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			if entry.IsDir() {
+				_ = os.RemoveAll(full)
+				continue
+			}
+			if !strings.HasSuffix(name, ".marker") {
+				continue
+			}
+			godName := strings.TrimSuffix(strings.TrimPrefix(name, publishStagingPrefix), ".marker")
+			if godName == "" || strings.ContainsAny(godName, "/\\\x00") {
+				continue
+			}
+			header := filepath.Join(dir, godName)
+			if _, err := os.Lstat(header); errors.Is(err, fs.ErrNotExist) {
+				// Header never committed: roll back our .data.
+				_ = os.RemoveAll(header + ".data")
+			}
+			_ = os.Remove(full)
+		}
+		syncDir(dir)
+	}
+	cleanDir(e.opts.OutputDir)
+	// GOD outputs live two levels down: <title>/<type>/.
+	titles, err := os.ReadDir(e.opts.OutputDir)
+	if err != nil {
+		return
+	}
+	for _, title := range titles {
+		if !title.IsDir() || title.Type()&os.ModeSymlink != 0 ||
+			strings.HasPrefix(title.Name(), publishStagingPrefix) {
+			continue
+		}
+		types, err := os.ReadDir(filepath.Join(e.opts.OutputDir, title.Name()))
+		if err != nil {
+			continue
+		}
+		for _, typ := range types {
+			if typ.IsDir() && typ.Type()&os.ModeSymlink == 0 {
+				cleanDir(filepath.Join(e.opts.OutputDir, title.Name(), typ.Name()))
+			}
+		}
+	}
+}
+
+// reconcilePublished resolves publish intents a previous process
+// recorded but may not have finished recording in the inventory: a
+// complete output on disk gets its inventory entry and completes
+// the item; a missing output clears the intent so a retry starts
+// clean. Partial GOD pairs were already rolled back by
+// removeStalePublish, so existence here means the commit rename
+// landed.
+func (e *ConversionEngine) reconcilePublished(ctx context.Context) {
+	rows, err := e.idx.db.QueryContext(ctx, `SELECT i.id,i.job_id,i.package_id,i.route,
+	 i.name,i.title_id,i.media_id,i.disc,i.discs,i.source_name,i.output_name,
+	 i.output_size,i.output_format,i.sha256,j.verify
+	 FROM conversion_job_items i JOIN conversion_jobs j ON j.id=i.job_id
+	 WHERE i.output_name<>'' AND i.status IN ('pending','failed')`)
+	if err != nil {
+		return
+	}
+	type intent struct {
+		itemID, jobID, packageID int64
+		route, name, titleID     string
+		mediaID, sourceName      string
+		disc, discs              int
+		outputName, outputFormat string
+		outputSize               int64
+		sha256                   string
+		verify                   bool
+	}
+	var intents []intent
+	for rows.Next() {
+		var in intent
+		if err := rows.Scan(&in.itemID, &in.jobID, &in.packageID, &in.route, &in.name,
+			&in.titleID, &in.mediaID, &in.disc, &in.discs, &in.sourceName,
+			&in.outputName, &in.outputSize, &in.outputFormat, &in.sha256, &in.verify); err == nil {
+			intents = append(intents, in)
+		}
+	}
+	rows.Close()
+	for _, in := range intents {
+		complete := false
+		if ok, _, _ := e.dirStatus(e.opts.OutputDir); ok && fs.ValidPath(in.outputName) {
+			full := filepath.Join(e.opts.OutputDir, filepath.FromSlash(in.outputName))
+			if info, err := os.Lstat(full); err == nil && info.Mode()&os.ModeSymlink == 0 {
+				complete = true
+				if in.outputFormat == string(FormatGOD) {
+					dataInfo, err := os.Lstat(full + ".data")
+					complete = err == nil && dataInfo.IsDir() &&
+						dataInfo.Mode()&os.ModeSymlink == 0
+				}
+			}
+		}
+		if !complete {
+			_, _ = e.idx.db.ExecContext(ctx, `UPDATE conversion_job_items
+			 SET output_name='',output_size=0,output_format='',sha256='',updated_ms=?
+			 WHERE id=?`, tuNowMS(), in.itemID)
+			continue
+		}
+		var existing int
+		_ = e.idx.db.QueryRowContext(ctx,
+			"SELECT count(*) FROM conversion_outputs WHERE name=?", in.outputName).Scan(&existing)
+		if existing == 0 {
+			_, _ = e.recordOutput(ctx, ConversionOutput{
+				Name: in.outputName, Format: in.outputFormat, Route: in.route,
+				TitleID: in.titleID, MediaID: in.mediaID, Disc: in.disc,
+				Discs: in.discs, Size: in.outputSize, SHA256: in.sha256,
+				SourcePackageID: in.packageID, SourceName: in.sourceName,
+				Verified: in.verify && in.outputFormat != string(FormatZAR),
+			})
+		}
+		_, _ = e.idx.db.ExecContext(ctx, `UPDATE conversion_job_items
+		 SET status='completed',bytes_done=bytes_total,speed_bps=0,error_kind='',
+		 error_message='',updated_ms=? WHERE id=?`, tuNowMS(), in.itemID)
+	}
+}
+
+// uniqueOutputName picks a collision-free name for original-ISO
+// imports only, where suffixing is the documented behavior.
+// Conversion outputs never use it: they fail closed on collision.
 func uniqueOutputName(dir, name string, isDir bool) string {
 	if _, err := os.Lstat(filepath.Join(dir, name)); errors.Is(err, fs.ErrNotExist) {
 		return name
@@ -1009,8 +1400,13 @@ func moveTree(src, dst string) error {
 		return convErr(ConvErrOutputInvalid, "refusing to publish a symlink")
 	}
 	if info.IsDir() {
-		if err := ensureSafeDir(dst); err != nil {
-			return ErrConversionOutputUnavailable
+		// Exclusive creation: merging into an existing directory
+		// would mix two outputs and hide partial publication.
+		if err := os.Mkdir(dst, 0755); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return ErrConversionOutputConflict
+			}
+			return convWrap(ConvErrIO, err, "create staged output directory")
 		}
 		entries, err := os.ReadDir(src)
 		if err != nil {

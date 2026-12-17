@@ -959,6 +959,9 @@ func (e *ConversionEngine) Plan(ctx context.Context, packageIDs []int64, route C
 	if ok, _, _ := e.dirStatus(e.opts.OutputDir); !ok {
 		plan.Warnings = append(plan.Warnings, "The conversion output area is unavailable; configure the output mount before converting.")
 	}
+	if e.sameStoragePool() {
+		plan.Warnings = append(plan.Warnings, "Workspace and output share one storage pool; free-space checks account for workspace, intermediate images, staging copies and accumulated outputs together.")
+	}
 	seenIDs := map[int64]bool{}
 	seenNames := map[string]bool{}
 	for _, packageID := range packageIDs {
