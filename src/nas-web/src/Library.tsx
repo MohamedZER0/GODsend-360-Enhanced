@@ -14,6 +14,7 @@ import {
 import { api, bytes } from './api'
 import { ArtworkJobsPanel } from './ArtworkJobs'
 import { TitleUpdateDetailSection } from './TitleUpdates'
+import { ConversionDetailSection } from './Conversion'
 import './library.css'
 
 type Layout = 'grid' | 'table'
@@ -553,6 +554,7 @@ function Detail({ item, close, revision }: { item: Package; close: () => void; r
             </section>
           )}
           <TitleUpdateDetailSection titleId={item.titleId} />
+          <ConversionDetailSection key={p.id} titleId={item.titleId} packageId={p.id} />
           {data.editions?.length ? (
             <section>
               <h3>Editions and discs ({data.editions.length})</h3>

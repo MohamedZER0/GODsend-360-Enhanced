@@ -1,5 +1,76 @@
 # GODsend 360 Enhanced development guide
 
+## Phase 5C Conversion Workshop and Compressatorium (version 0.7.0 preview)
+
+Phase 5C adds conversion to the Enhanced NAS without weakening the
+read-only library boundary. Schema 7 adds `conversion_jobs`,
+`conversion_job_items` and `conversion_outputs`; back up the closed
+database before upgrading. Sources are read from `/library` (read-only)
+and `/downloads/imports`; temporary files go to the new writable
+`/workspace` mount and completed results to `/output`
+(`NAS_WORKSPACE`/`NAS_OUTPUT` in Compose, `-workspace`/`-output` flags,
+`NAS_WORKSPACE_DIR`/`NAS_OUTPUT_DIR` environment overrides). Without
+`/workspace` or `/output`, conversion is disabled with a clear status
+while the library, metadata and title updates keep working. Outputs
+are never overwritten and every item runs free-space prechecks.
+Sizing: workspace at least the largest game times concurrency, output
+at least the converted portion of the library (reconstructed ISOs are
+full disc size).
+
+The converter is native Go; no external binaries are bundled. Routes
+implemented and tested with synthetic fixtures: GOD to reconstructed
+ISO (game partition at the XGD3 offset, zero-filled prefix, not
+bit-perfect, not the original, not a Redump match, video/security
+partitions unrestorable), GOD to extracted XEX, ISO to GOD (unsigned
+header like iso2god-rs output, trimmed to the last used sector), ISO
+to extracted XEX, ISO to trimmed XISO, extracted XEX to XISO (native
+XDVDFS builder) and extracted XEX to GOD via an intermediate XISO.
+ISO to ZAR has no native writer and exists only through the optional
+Compressatorium provider (`zar_compress` capability), with outputs
+recorded `verified=false`. Format taxonomy: `god`, `iso-original`,
+`iso-reconstructed`, `xiso-trimmed`, `xex-extracted`, `zar`;
+reconstructed images are always labelled as such.
+
+Jobs form a persistent queue with one active job; item concurrency
+defaults to 1 and caps at 4, a CPU limit caps effective concurrency
+and a memory soft limit bounds buffering. Pause cancels the in-flight
+item and discards its partial output; resume restarts that item.
+Cancel and retry-failed are supported, restart marks a running job
+interrupted for retry, and items report bytes, speed and ETA with
+history/logs keeping error kinds, messages and notes. Multi-disc
+titles convert as per-disc items with provenance and are never merged.
+A GOD source is fully hash-verified before conversion; outputs get a
+structural verification pass plus a recorded SHA-256 (ZAR excepted,
+unverified). Original ISOs import from `/downloads/imports` to
+`/output/originals` with catalog matching; ownership of a file is not
+treated as authorization to redistribute it, and Internet Archive
+acquisition of originals is deferred (the IA provider stays
+title-update only).
+
+Tool evaluation (nothing bundled): iso2god-rs (MIT) reached native
+parity instead of bundling; extract-xiso (modified BSD) not bundled,
+with its rewrite rename hazard noted as a further reason to keep it
+away from the library; rom-converto (MIT) not bundled, keyless builds
+considered and embedded-keys builds rejected, no key material shipped;
+GOD2ISO (CC BY-SA, Windows/.NET GUI fork) rejected. Compressatorium
+(pacnpal, no published license) is an optional, disabled-by-default,
+operator-run external provider over its documented REST API with token
+auth (upstream auth is off by default, so operators must enable it;
+the token here is write-only and never returned or logged). It works
+on shared-volume `file_path` references only, has no GOD mode, and
+path mappings restrict local roots to `/workspace` and `/output`,
+never `/library`. It is mock-tested only and needs live validation.
+
+API surface is `/api/v1/conversion` (summary, sources, plan, jobs and
+job items/control, outputs, per-title sources/results, imports/import,
+settings, compressatorium/test); see
+[docs/nas/conversion-workshop.md](docs/nas/conversion-workshop.md) for
+the conversion matrix, endpoint table and limitations (extracted XEX
+at the library root refused, ISO probe cap 500, one active job, ZAR
+unverified). Nothing installs, activates or transfers content to a
+console, and source packages, signatures, licensing and DRM are never
+modified.
+
 ## Phase 5B.1 Bulk title-update downloads (backend, version 0.6.1 preview)
 
 Phase 5B.1 builds on the Phase 5B Title Update Manager below without a

@@ -82,6 +82,19 @@ export const messages: Record<string, string> = {
   title_not_found: 'That title is not in the catalog. Run a library scan and try again.',
   plan_changed: 'The download plan changed. Review the refreshed plan and confirm again.',
   nothing_to_download: 'There is nothing to download.',
+  workspace_unavailable:
+    'The conversion workspace is unavailable. Configure the workspace mount before converting.',
+  output_unavailable:
+    'The conversion output area is unavailable. Configure the output mount before converting.',
+  conversion_unavailable: 'Conversion is unavailable on this server yet.',
+  invalid_route: 'That conversion route is not available on this server.',
+  route_unavailable: 'That conversion route is not available on this server.',
+  source_unavailable: 'The source package is no longer available in the catalog.',
+  output_conflict: 'An output with this name already exists and was not overwritten.',
+  compressatorium_unavailable:
+    'The external Compressatorium service is unavailable. Local routes are unaffected.',
+  invalid_settings: 'Check the conversion settings and try again.',
+  invalid_import: 'That import file was rejected. Check the file and try again.',
 }
 let token = ''
 export function session(s: Session) {

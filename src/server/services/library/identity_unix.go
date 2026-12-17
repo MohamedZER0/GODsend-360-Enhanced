@@ -19,3 +19,12 @@ func singleLink(info fs.FileInfo) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	return ok && st.Nlink == 1
 }
+
+// deviceID identifies the filesystem a file lives on, for detecting
+// when two roots share one underlying storage pool.
+func deviceID(info fs.FileInfo) string {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return fmt.Sprintf("%x", st.Dev)
+	}
+	return ""
+}

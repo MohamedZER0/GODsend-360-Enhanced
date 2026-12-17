@@ -28,6 +28,14 @@ services:
         target: /downloads
         bind: {create_host_path: false}
       - type: bind
+        source: "${NAS_WORKSPACE:?Provide a writable conversion workspace directory}"
+        target: /workspace
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${NAS_OUTPUT:?Provide a writable conversion output directory}"
+        target: /output
+        bind: {create_host_path: false}
+      - type: bind
         source: "${NAS_TLS:?Provide a certificate directory}"
         target: /tls
         read_only: true

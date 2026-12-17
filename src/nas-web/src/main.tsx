@@ -24,6 +24,7 @@ import {
   LogOut,
   ScanLine,
   RefreshCw,
+  Repeat,
   X,
   Copy,
   TriangleAlert,
@@ -41,6 +42,7 @@ import {
 } from 'lucide-react'
 import { Library } from './Library'
 import { TitleUpdatesPage, TitleUpdateSummaryPanel } from './TitleUpdates'
+import { ConversionPage } from './Conversion'
 import { ProvidersPanel } from './Providers'
 import { Xbox } from './Xbox'
 import { api, bytes, session, when, messages, type Session, type Dashboard, type Job } from './api'
@@ -57,6 +59,7 @@ const nav: [string, string, LucideIcon][] = [
   ['dlc', 'DLC', Puzzle],
   ['update', 'Title Updates', FileUp],
   ['title-updates', 'Title Update Manager', RefreshCw],
+  ['conversion-workshop', 'Conversion Workshop', Repeat],
   ['avatar', 'Avatar Items', Shirt],
   ['other', 'Other Content', Shapes],
   ['xbox', 'Xbox 360', Joystick],
@@ -469,6 +472,8 @@ function Workspace({ user, update }: { user: Session; update: (s: Session) => vo
             <Overview data={data} jobs={jobs} />
           ) : key === 'title-updates' ? (
             <TitleUpdatesPage />
+          ) : key === 'conversion-workshop' ? (
+            <ConversionPage />
           ) : key === 'xbox' ? (
             <Xbox key={data.lastIndexedAt} route={route} />
           ) : key === 'history' ? (

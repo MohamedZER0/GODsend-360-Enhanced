@@ -168,6 +168,21 @@ var migrations = []string{
  CREATE INDEX title_update_job_history ON title_update_jobs(status,id);
  CREATE TABLE title_update_job_items(job_id INTEGER NOT NULL,item_key TEXT NOT NULL,title_id TEXT NOT NULL DEFAULT '',update_id INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'pending',bytes_done INTEGER NOT NULL DEFAULT 0,bytes_total INTEGER NOT NULL DEFAULT 0,speed_bps INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,error_kind TEXT NOT NULL DEFAULT '',updated_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(job_id,item_key));
  CREATE INDEX title_update_job_items_status ON title_update_job_items(job_id,status);`,
+	// Phase 5C: Conversion Workshop. Jobs/items mirror the title-update
+	// engine with one active job; items carry provenance (title/media/
+	// disc/edition/source) so history survives catalog changes, and
+	// conversion_outputs inventories everything written to the output
+	// area (converted or imported originals) with its format taxonomy.
+	// Settings and the Compressatorium provider config live in
+	// app_settings/provider_config (schema 4); only sanitized error
+	// kinds/messages are stored, never paths, URLs or credentials.
+	`CREATE TABLE conversion_jobs(id INTEGER PRIMARY KEY,kind TEXT NOT NULL DEFAULT 'conversion',route TEXT NOT NULL,status TEXT NOT NULL,verify INTEGER NOT NULL DEFAULT 0,total INTEGER NOT NULL DEFAULT 0,created_ms INTEGER NOT NULL,started_ms INTEGER NOT NULL DEFAULT 0,finished_ms INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '');
+ CREATE UNIQUE INDEX one_active_conversion_job ON conversion_jobs((1)) WHERE status IN ('running','paused');
+ CREATE INDEX conversion_job_history ON conversion_jobs(status,id);
+ CREATE TABLE conversion_job_items(id INTEGER PRIMARY KEY,job_id INTEGER NOT NULL,package_id INTEGER NOT NULL DEFAULT 0,route TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',name TEXT NOT NULL DEFAULT '',title_id TEXT NOT NULL DEFAULT '',media_id TEXT NOT NULL DEFAULT '',disc INTEGER NOT NULL DEFAULT 0,discs INTEGER NOT NULL DEFAULT 0,edition TEXT NOT NULL DEFAULT '',source_name TEXT NOT NULL DEFAULT '',source_kind TEXT NOT NULL DEFAULT '',bytes_done INTEGER NOT NULL DEFAULT 0,bytes_total INTEGER NOT NULL DEFAULT 0,speed_bps INTEGER NOT NULL DEFAULT 0,output_name TEXT NOT NULL DEFAULT '',output_size INTEGER NOT NULL DEFAULT 0,output_format TEXT NOT NULL DEFAULT '',sha256 TEXT NOT NULL DEFAULT '',error_kind TEXT NOT NULL DEFAULT '',error_message TEXT NOT NULL DEFAULT '',notes TEXT NOT NULL DEFAULT '',attempts INTEGER NOT NULL DEFAULT 0,updated_ms INTEGER NOT NULL DEFAULT 0);
+ CREATE INDEX conversion_job_items_status ON conversion_job_items(job_id,status,id);
+ CREATE TABLE conversion_outputs(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,format TEXT NOT NULL,route TEXT NOT NULL DEFAULT '',title_id TEXT NOT NULL DEFAULT '',media_id TEXT NOT NULL DEFAULT '',disc INTEGER NOT NULL DEFAULT 0,discs INTEGER NOT NULL DEFAULT 0,size INTEGER NOT NULL DEFAULT 0,sha256 TEXT NOT NULL DEFAULT '',source_package_id INTEGER NOT NULL DEFAULT 0,source_name TEXT NOT NULL DEFAULT '',verified INTEGER NOT NULL DEFAULT 0,created_ms INTEGER NOT NULL);
+ CREATE INDEX conversion_outputs_title ON conversion_outputs(title_id,created_ms);`,
 }
 
 func (x *Index) migrate() error {

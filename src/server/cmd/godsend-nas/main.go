@@ -46,6 +46,8 @@ func run() error {
 	root := flag.String("library", "/library", "read-only source")
 	data := flag.String("data", "/data", "private persistent data")
 	downloads := flag.String("downloads", downloadsDefault(), "writable title-update staging area (absent disables downloads/imports)")
+	workspace := flag.String("workspace", envDirDefault("NAS_WORKSPACE_DIR", "/workspace"), "writable conversion workspace (absent disables conversion)")
+	output := flag.String("output", envDirDefault("NAS_OUTPUT_DIR", "/output"), "writable conversion output area (absent disables conversion)")
 	cert := flag.String("cert", "", "TLS certificate chain")
 	key := flag.String("key", "", "TLS private key")
 	local := flag.Bool("local-http", false, "allow HTTP only on a literal loopback address")
@@ -107,7 +109,7 @@ func run() error {
 	if err != nil {
 		return errors.New("invalid console configuration")
 	}
-	app, err := nas.NewWithOptions(idx, auth, *origin, assets, nas.Options{Console: console, DownloadsDir: *downloads})
+	app, err := nas.NewWithOptions(idx, auth, *origin, assets, nas.Options{Console: console, DownloadsDir: *downloads, WorkspaceDir: *workspace, OutputDir: *output})
 	if err != nil {
 		return errors.New("cannot start NAS application: check origin, catalog and embedded UI build")
 	}
@@ -167,8 +169,13 @@ func validTransport(addr, origin, cert, key string, local bool) bool {
 
 // downloadsDefault honors NAS_DOWNLOADS_DIR, else the container mount.
 func downloadsDefault() string {
-	if dir := os.Getenv("NAS_DOWNLOADS_DIR"); dir != "" {
+	return envDirDefault("NAS_DOWNLOADS_DIR", "/downloads")
+}
+
+// envDirDefault honors an environment override for a writable area.
+func envDirDefault(env, fallback string) string {
+	if dir := os.Getenv(env); dir != "" {
 		return dir
 	}
-	return "/downloads"
+	return fallback
 }
