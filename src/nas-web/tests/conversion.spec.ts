@@ -26,6 +26,7 @@ type MockState = {
   imports: Record<string, any>[]
   settings: Record<string, any>
   compressatorium: Record<string, any>
+  candidates: Record<string, any>[]
 }
 
 const sources = [
@@ -115,6 +116,34 @@ const routes = [
     targetFormat: 'extracted-xex',
     available: true,
     reason: '',
+    providers: [
+      { provider: 'native', available: true, state: 'available', reasonKind: '', reason: '' },
+      {
+        provider: 'compressatorium',
+        available: true,
+        state: 'connected',
+        reasonKind: '',
+        reason: '',
+      },
+    ],
+  },
+  {
+    id: 'iso-to-xiso',
+    label: 'ISO to Trimmed XISO',
+    sourceFormat: 'iso',
+    targetFormat: 'xiso-trimmed',
+    available: true,
+    reason: '',
+    providers: [
+      { provider: 'native', available: true, state: 'available', reasonKind: '', reason: '' },
+      {
+        provider: 'compressatorium',
+        available: false,
+        state: 'configured',
+        reasonKind: 'missing_binary',
+        reason: 'The external tool is not installed.',
+      },
+    ],
   },
   {
     id: 'xex-to-god',
@@ -131,12 +160,36 @@ const routes = [
     targetFormat: 'zar',
     available: false,
     reason: 'ZAR writing is not supported yet',
+    providers: [
+      {
+        provider: 'native',
+        available: false,
+        state: 'unsupported',
+        reasonKind: 'unsupported_version',
+        reason: 'No native ZAR writer.',
+      },
+      {
+        provider: 'compressatorium',
+        available: false,
+        state: 'configured',
+        reasonKind: 'missing_binary',
+        reason: 'The external tool is not installed.',
+      },
+    ],
   },
 ]
 
 const output = (over: Record<string, any>) => ({
   id: 1,
   name: 'Alpha Quest (previous).iso',
+  gameName: 'Alpha Quest',
+  edition: 'Standard',
+  region: 'PAL',
+  state: 'present',
+  verified: true,
+  verifiedMs: 1700000000000,
+  routes: ['iso-to-god', 'iso-to-xex'],
+  sourceFormat: 'god',
   titleId: '4E000100',
   mediaId: 'C4000010',
   disc: 1,
@@ -163,15 +216,53 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
       output({
         id: 2,
         name: 'Beta Drift.xiso',
+        gameName: 'Beta Drift',
         titleId: '4E000101',
         mediaId: 'C4000011',
         disc: 1,
         discs: 1,
-        format: 'trimmed-xiso',
+        format: 'xiso-trimmed',
         route: 'iso-to-xiso',
         sha256: 'b'.repeat(64),
         sourceName: 'Beta Drift',
+        verified: false,
+        verifiedMs: 0,
+        routes: ['xex-to-god'],
       }),
+      output({
+        id: 3,
+        name: 'Gamma Vale (missing).iso',
+        gameName: 'Gamma Vale',
+        titleId: '4E000102',
+        mediaId: 'C4000012',
+        disc: 1,
+        discs: 1,
+        format: 'iso-reconstructed',
+        route: 'god-to-iso',
+        sha256: 'e'.repeat(64),
+        sourceName: 'Gamma Vale',
+        state: 'missing',
+        verified: false,
+        verifiedMs: 0,
+      }),
+    ],
+    candidates: [
+      {
+        id: 11,
+        titleId: '4E000100',
+        mediaId: 'C4000010',
+        edition: 'Standard',
+        region: 'PAL',
+        disc: 1,
+        discs: 2,
+        provider: 'internet-archive',
+        name: 'Alpha Quest (original).iso',
+        size: 4294967296,
+        sha256: 'f'.repeat(64),
+        trustedHash: true,
+        matchStatus: 'matched',
+        discoveredMs: 1700000000000,
+      },
     ],
     imports: [
       {
@@ -184,25 +275,84 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
         matched: true,
       },
     ],
-    settings: { concurrency: 1, cpuLimit: 0, memoryLimitMB: 0, autoVerify: false },
+    settings: {
+      concurrency: 1,
+      cpuLimit: 0,
+      memoryLimitMB: 0,
+      autoVerify: false,
+      humanReadableNames: false,
+      isoArchiveEnabled: true,
+      isoArchiveItems: ['synthetic-archive-item'],
+    },
     compressatorium: {
       configured: false,
       enabled: false,
       hasToken: false,
       baseUrl: '',
+      version: '',
+      state: 'configured',
       capabilities: [],
+      capabilityDetails: [
+        {
+          route: 'iso-to-zar',
+          tool: 'zar-tool',
+          mode: 'external',
+          available: false,
+          reasonKind: 'missing_binary',
+          reason: 'The external tool is not installed.',
+        },
+        {
+          route: 'iso-to-xiso-external',
+          tool: 'xiso-tool',
+          mode: 'external',
+          available: true,
+          reasonKind: '',
+          reason: '',
+        },
+      ],
       lastTestOk: false,
       lastTestError: '',
+      pathMappings: [],
+      mappingStatuses: [],
     },
     ...over,
   }
 
-  const planFor = (packageIds: number[], route: string) => {
-    const items = packageIds.map((packageId) => {
+  const planFor = (
+    packageIds: number[],
+    route: string,
+    outputIds: number[] = [],
+    provider = '',
+  ) => {
+    const outputItems = outputIds.map((outputId) => {
+      const source = state.outputs.find((o) => o.id === outputId)
+      const name = source?.gameName || source?.name || 'Previous output'
+      return {
+        packageId: 0,
+        outputId,
+        provider: provider || 'native',
+        sourceFormat: source?.format || '',
+        gameName: name,
+        name,
+        titleId: source?.titleId || '4E000100',
+        mediaId: source?.mediaId || 'C4000010',
+        disc: source?.disc || 1,
+        discs: source?.discs || 1,
+        route,
+        estimatedBytes: Math.floor((source?.size || 2147483648) / 2),
+        outputName: name + ' (again).iso',
+        conflict: '',
+      }
+    })
+    const items = [...outputItems, ...packageIds.map((packageId) => {
       const source = sources.find((s) => s.packageId === packageId)
       const name = source?.name || 'Verdant Circuit'
       return {
         packageId,
+        outputId: 0,
+        provider: provider || 'native',
+        sourceFormat: source?.format || '',
+        gameName: name,
         name,
         titleId: source?.titleId || '4E000100',
         mediaId: source?.mediaId || 'C4000010',
@@ -213,12 +363,13 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
         outputName: name + '.iso',
         conflict: '',
       }
-    })
+    })]
     return {
       items,
       totalEstimatedBytes: items.reduce((sum, item) => sum + item.estimatedBytes, 0),
       destination: 'output/conversions',
       warnings: ['Estimated sizes may differ from the final output size.'],
+      provider: provider || 'native',
     }
   }
 
@@ -237,6 +388,8 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
         job.finishedMs = 1700000060000
         for (const item of job.items) {
           item.status = 'completed'
+          item.stage = 'completed'
+          item.percent = 100
           item.bytesDone = item.bytesTotal
           item.speedBps = 0
           item.outputSize = item.bytesTotal
@@ -289,6 +442,8 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
         },
       })
     if (path.endsWith('/sources')) {
+      if (url.searchParams.get('filter') === 'god-without-original')
+        return json({ sources: sources.filter((s) => s.format === 'god') })
       const search = (url.searchParams.get('search') || '').toLowerCase()
       const format = url.searchParams.get('format') || ''
       return json({
@@ -298,9 +453,37 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
         ),
       })
     }
-    if (path.endsWith('/plan')) return json(planFor(body.packageIds || [], body.route))
+    if (path.endsWith('/iso-candidates/discover')) return json({ candidates: state.candidates })
+    if (path.endsWith('/iso-candidates/plan'))
+      return json({
+        items: (body.candidateIds || []).map((candidateId: number) => {
+          const candidate = state.candidates.find((c) => c.id === candidateId)
+          return {
+            candidateId,
+            name: candidate?.name || 'Candidate',
+            titleId: candidate?.titleId || '',
+            mediaId: candidate?.mediaId || '',
+            disc: candidate?.disc || 1,
+            size: candidate?.size || 0,
+            matchStatus: candidate?.matchStatus || 'matched',
+            outputName: 'originals/' + (candidate?.name || 'candidate.iso'),
+            conflict: '',
+          }
+        }),
+        totalBytes: 4294967296,
+        warnings: [
+          'Owning a game is not authorization to download it. Only download original ISOs from items you are authorized to obtain.',
+        ],
+      })
+    if (path.endsWith('/iso-candidates/confirm')) {
+      state.candidates = state.candidates.map((c) => ({ ...c, matchStatus: 'downloaded' }))
+      return json({ id: 99, kind: 'iso-download', status: 'running', route: 'iso-download' }, 202)
+    }
+    if (path.endsWith('/iso-candidates')) return json({ candidates: state.candidates })
+    if (path.endsWith('/plan'))
+      return json(planFor(body.packageIds || [], body.route, body.outputIds || [], body.provider))
     if (path.endsWith('/jobs') && req.method() === 'POST') {
-      const plan = planFor(body.packageIds || [], body.route)
+      const plan = planFor(body.packageIds || [], body.route, body.outputIds || [], body.provider)
       const job: Record<string, any> = {
         id: state.jobs.length + 1,
         kind: 'conversion',
@@ -325,11 +508,17 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
         items: plan.items.map((item, i) => ({
           id: i + 1,
           packageId: item.packageId,
+          sourceOutputId: item.outputId || 0,
+          provider: item.provider || 'native',
           name: item.name,
           titleId: item.titleId,
+          mediaId: item.mediaId,
           disc: item.disc,
+          discs: item.discs,
           route: item.route,
           status: i === 0 ? 'running' : 'queued',
+          stage: i === 0 ? 'converting' : 'preparing',
+          percent: i === 0 ? 55 : 2,
           bytesDone: i === 0 ? Math.floor(item.estimatedBytes / 2) : 0,
           bytesTotal: item.estimatedBytes,
           speedBps: i === 0 ? 1048576 : 0,
@@ -365,7 +554,42 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
       const { items, polls, ...publicJob } = job || {}
       return json(publicJob, 202)
     }
-    if (path.endsWith('/outputs')) return json({ outputs: state.outputs })
+    if (path.includes('/outputs/') && path.endsWith('/verify')) {
+      const target = state.outputs.find(
+        (o) => String(o.id) === path.split('/outputs/')[1].split('/')[0],
+      )
+      if (target) {
+        target.verified = target.state === 'present'
+        target.verifiedMs = 1700000060000
+      }
+      return json(target || { error: 'not_found' }, target ? 200 : 404)
+    }
+    if (path.includes('/outputs/') && path.endsWith('/delete')) {
+      const target = state.outputs.find(
+        (o) => String(o.id) === path.split('/outputs/')[1].split('/')[0],
+      )
+      if (!target || !body.confirm || target.format === 'iso-original')
+        return json({ error: 'invalid_request' }, 400)
+      state.outputs = state.outputs.filter((o) => o.id !== target.id)
+      return json({ removed: true, id: target.id })
+    }
+    if (path.endsWith('/outputs')) {
+      const search = (url.searchParams.get('search') || '').toLowerCase()
+      const format = url.searchParams.get('format') || ''
+      const outputState = url.searchParams.get('state') || ''
+      return json({
+        outputs: state.outputs.filter(
+          (o) =>
+            (!search ||
+              [o.name, o.gameName, o.titleId, o.mediaId, o.edition]
+                .join(' ')
+                .toLowerCase()
+                .includes(search)) &&
+            (!format || o.format === format) &&
+            (!outputState || o.state === outputState),
+        ),
+      })
+    }
     if (path.includes('/titles/'))
       return json({
         sources: sources.filter((s) => s.titleId === '4E000100'),
@@ -398,7 +622,17 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
         lastTestOk: true,
         lastTestError: '',
       }
-      return json({ ok: true, version: '1.2.3', capabilities: ['iso-to-zar', 'trim-xiso'], error: '' })
+      return json({
+        ok: true,
+        version: '1.2.3',
+        capabilities: ['iso-to-zar', 'trim-xiso'],
+        capabilityDetails: state.compressatorium.capabilityDetails,
+        mappingStatuses: [
+          { local: '/output', remote: '/shared/output', ok: true, reasonKind: '', reason: '' },
+        ],
+        state: 'connected',
+        error: '',
+      })
     }
     if (path.endsWith('/settings')) {
       state.settings = {
@@ -406,6 +640,9 @@ async function mockConversion(page: Page, over: Partial<MockState> = {}): Promis
         cpuLimit: body.cpuLimit,
         memoryLimitMB: body.memoryLimitMB,
         autoVerify: body.autoVerify,
+        humanReadableNames: body.humanReadableNames,
+        isoArchiveEnabled: body.isoArchiveEnabled,
+        isoArchiveItems: body.isoArchiveItems,
       }
       state.compressatorium = {
         ...state.compressatorium,
@@ -483,6 +720,8 @@ test('routes, storage, select-all, plan dialog and job progress to completion', 
   await expect(page.getByText(/Job 1 · conversion · god-to-iso · running/)).toBeVisible()
   await expect(page.getByLabel('Conversion job progress')).toHaveAttribute('aria-valuenow', '50')
   await expect(page.getByText(/Now converting:/)).toBeVisible()
+  await expect(page.getByLabel('Conversion stage: Converting')).toBeVisible()
+  await expect(page.getByText('Publishing', { exact: true })).toBeVisible()
   await expect(page.getByText(/ETA 30s/)).toBeVisible()
   await page.getByRole('button', { name: 'Pause job' }).click()
   await expect(page.getByText(/Job 1 · conversion · god-to-iso · paused/)).toBeVisible()
@@ -498,7 +737,7 @@ test('routes, storage, select-all, plan dialog and job progress to completion', 
   // New outputs land in the inventory with hash and provenance.
   const outputs = page.getByLabel('Conversion outputs')
   await expect(outputs.getByText('Alpha Quest.iso', { exact: true })).toBeVisible()
-  await expect(outputs.getByText('Reconstructed ISO').first()).toBeVisible()
+  await expect(outputs.locator('table').getByText('Reconstructed ISO').first()).toBeVisible()
 })
 
 test('unavailable workspace and output storage banners block converting', async ({ page, nas }) => {
@@ -523,8 +762,10 @@ test('outputs inventory, original ISO import, settings and Compressatorium test'
 
   // Outputs inventory: taxonomy labels, short hash, provenance, disc info.
   const outputs = page.getByLabel('Conversion outputs')
-  await expect(outputs.getByText('Reconstructed ISO')).toBeVisible()
-  await expect(outputs.getByText('Trimmed XISO')).toBeVisible()
+  await expect(outputs.locator('table').getByText('Reconstructed ISO').first()).toBeVisible()
+  await expect(outputs.locator('table').getByText('Trimmed XISO')).toBeVisible()
+  await expect(outputs.locator('table').getByText('Present').first()).toBeVisible()
+  await expect(outputs.locator('table').getByText('Missing', { exact: true })).toBeVisible()
   await expect(outputs.getByText('aaaaaaaaaaaa…')).toBeVisible()
   await expect(outputs.getByText('Disc 1 of 2')).toBeVisible()
 
@@ -537,7 +778,7 @@ test('outputs inventory, original ISO import, settings and Compressatorium test'
     name: 'Beta Drift.iso',
   })
   await expect(page.getByText('No files waiting in the imports folder.')).toBeVisible()
-  await expect(outputs.getByText('Original ISO')).toBeVisible()
+  await expect(outputs.locator('table').getByText('Original ISO')).toBeVisible()
 
   // Settings + Compressatorium: external, optional, shared-directory only.
   await expect(page.getByText(/external service you run yourself/)).toBeVisible()
@@ -546,6 +787,9 @@ test('outputs inventory, original ISO import, settings and Compressatorium test'
   await page.getByLabel(/CPU limit/).fill('2')
   await page.getByLabel(/Memory limit/).fill('2048')
   await page.getByLabel(/Verify outputs automatically/).check()
+  await page.getByLabel(/Human-readable output filenames/).check()
+  await expect(page.getByLabel(/Enable original ISO acquisition/)).toBeChecked()
+  await page.getByLabel(/Allowlisted archive items/).fill('synthetic-archive-item\nsecond-item')
   await page.getByLabel(/Enable Compressatorium/).check()
   await page.getByLabel('Compressatorium base URL').fill('http://compressatorium.local:8080')
   await page.getByLabel(/Compressatorium token/).fill('synthetic-token')
@@ -561,6 +805,9 @@ test('outputs inventory, original ISO import, settings and Compressatorium test'
     cpuLimit: 2,
     memoryLimitMB: 2048,
     autoVerify: true,
+    humanReadableNames: true,
+    isoArchiveEnabled: true,
+    isoArchiveItems: ['synthetic-archive-item', 'second-item'],
     compressatoriumEnabled: true,
     compressatoriumBaseUrl: 'http://compressatorium.local:8080',
     compressatoriumToken: 'synthetic-token',
@@ -573,6 +820,95 @@ test('outputs inventory, original ISO import, settings and Compressatorium test'
   await page.getByRole('button', { name: 'Test Compressatorium connection' }).click()
   await expect(page.getByText(/Compressatorium connection OK · version 1\.2\.3/)).toBeVisible()
   await expect(page.getByText(/Compressatorium capabilities: iso-to-zar, trim-xiso/)).toBeVisible()
+  await expect(page.getByLabel('Compressatorium capability details')).toContainText(
+    'The external tool is not installed.',
+  )
+  await expect(page.getByText('Compressatorium state:')).toContainText('Connected')
+})
+
+test('provider selection, outputs inventory actions and ISO acquisition', async ({ page, nas }) => {
+  const state = await mockConversion(page)
+  await login(page, nas)
+  await page.getByRole('link', { name: 'Conversion Workshop', exact: true }).click()
+
+  // Capability details + provider states are visible before choosing.
+  await expect(page.getByLabel('Compressatorium capability details')).toContainText('iso-to-zar')
+  await expect(page.getByText(/Compressatorium: unavailable \(Configured\)/).first()).toBeVisible()
+
+  // Choose a route with both providers and pick Compressatorium.
+  await page.getByLabel(/ISO to Extracted XEX/).check()
+  const providerPicker = page.getByRole('group', { name: 'Conversion provider' })
+  await expect(providerPicker.getByText('Native (this server)')).toBeVisible()
+  await expect(providerPicker.getByText('Connected')).toBeVisible()
+  await providerPicker.getByLabel(/Compressatorium/).check()
+  await page.getByLabel('Select Beta Drift for conversion').check()
+  await page.getByRole('button', { name: 'Convert selected (1)' }).click()
+  const dialog = page.getByRole('alertdialog', { name: 'Confirm conversion' })
+  await expect(dialog.getByText(/using Compressatorium/)).toBeVisible()
+  await dialog.getByRole('button', { name: 'Confirm conversion' }).click()
+  await expect
+    .poll(
+      () =>
+        state.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/conversion/jobs'))
+          .at(-1)?.body,
+    )
+    .toMatchObject({ packageIds: [103], route: 'iso-to-xex', provider: 'compressatorium' })
+
+  // Outputs: search/filter, state badges, re-verify, convert again, removal.
+  const outputs = page.getByLabel('Conversion outputs')
+  await outputs.getByLabel('Search outputs').fill('Gamma')
+  await expect(outputs.getByText('Gamma Vale (missing).iso')).toBeVisible()
+  await expect(outputs.getByText('Alpha Quest (previous).iso')).toHaveCount(0)
+  await outputs.getByLabel('Search outputs').fill('')
+  await outputs.getByLabel('Output state filter').selectOption('missing')
+  await expect(outputs.locator('table').getByText('Missing', { exact: true })).toBeVisible()
+  await expect(outputs.getByText('Beta Drift.xiso')).toHaveCount(0)
+  await outputs.getByLabel('Output state filter').selectOption('')
+  await outputs.getByRole('button', { name: 'Re-verify Beta Drift.xiso' }).click()
+  await expect(outputs.getByText(/Re-verified Beta Drift\.xiso: Present/)).toBeVisible()
+
+  await outputs.getByRole('button', { name: 'Convert Alpha Quest (previous).iso again' }).click()
+  await expect(page.getByText(/selected as a conversion source/)).toBeVisible()
+  await expect(page.getByText(/1 output source/)).toBeVisible()
+  await page.getByRole('button', { name: /Convert selected/ }).first().click()
+  const againDialog = page.getByRole('alertdialog', { name: 'Confirm conversion' })
+  await expect(againDialog.getByText(/from previous output/)).toBeVisible()
+  await againDialog.getByRole('button', { name: 'Confirm conversion' }).click()
+  await expect
+    .poll(
+      () =>
+        state.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/conversion/jobs'))
+          .at(-1)?.body,
+    )
+    .toMatchObject({ outputIds: [1] })
+
+  await outputs.getByRole('button', { name: 'Remove Beta Drift.xiso' }).click()
+  const removal = page.getByRole('alertdialog', { name: 'Confirm output removal' })
+  await expect(removal.getByText(/Only generated outputs can be removed/)).toBeVisible()
+  await removal.getByRole('button', { name: 'Confirm removal' }).click()
+  await expect(outputs.getByText(/Removed generated output Beta Drift\.xiso/)).toBeVisible()
+  expect(
+    state.requests.find((r) => r.path.endsWith('/outputs/2/delete'))?.body,
+  ).toEqual({ confirm: true })
+
+  // ISO acquisition: candidates, GOD-without-original filter, plan + confirm.
+  const iso = page.getByLabel('Original ISO acquisition')
+  await expect(iso.getByText('Alpha Quest (original).iso')).toBeVisible()
+  await expect(iso.getByText(/Matches a library edition/).first()).toBeVisible()
+  await iso.getByLabel(/Only GOD games without an original ISO/).check()
+  await expect(iso.getByText(/GOD sources without an original ISO/)).toBeVisible()
+  await iso.getByRole('button', { name: 'Discover candidates' }).click()
+  await expect(iso.getByText(/Discovery finished: 1 candidate/)).toBeVisible()
+  await iso.getByLabel('Select ISO candidate Alpha Quest (original).iso').check()
+  await iso.getByRole('button', { name: /Preview download plan/ }).click()
+  const isoPlan = page.getByRole('alertdialog', { name: 'Confirm ISO download' })
+  await expect(isoPlan.getByText(/originals\/Alpha Quest \(original\)\.iso/)).toBeVisible()
+  await expect(isoPlan.getByText(/not authorization to download/)).toBeVisible()
+  await isoPlan.getByRole('button', { name: 'Confirm download' }).click()
+  await expect(iso.getByText(/Original ISO download started/)).toBeVisible()
+  expect(
+    state.requests.find((r) => r.path.endsWith('/iso-candidates/confirm'))?.body,
+  ).toEqual({ candidateIds: [11], confirm: true })
 })
 
 test('game detail convert section', async ({ page, nas }) => {

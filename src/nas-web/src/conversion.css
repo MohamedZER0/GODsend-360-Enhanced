@@ -480,3 +480,92 @@
     justify-content: center;
   }
 }
+
+/* v1.0.0: stages, output states, capabilities, row actions */
+.cv-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.cv-stages li {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.cv-stages li.cv-stage-done {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.cv-stages li.cv-stage-current {
+  background: var(--selected);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.cv-state-present {
+  color: var(--accent);
+  background: var(--selected);
+}
+.cv-state-missing,
+.cv-state-modified {
+  color: var(--danger);
+}
+.cv-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cv-row-actions button {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.cv-capabilities {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.cv-capabilities li {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+.cv-capabilities small {
+  display: block;
+  margin-top: 3px;
+}
+.cv-settings textarea {
+  border: 1px solid var(--line);
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 10px 13px;
+  max-width: 100%;
+  min-width: 0;
+  resize: vertical;
+}
+.cv-import-list small {
+  color: var(--muted);
+}
+@media (max-width: 720px) {
+  .cv-row-actions > button {
+    flex: 1 1 auto;
+  }
+  .cv-stages li {
+    flex: 1 1 auto;
+    text-align: center;
+  }
+}

@@ -1,4 +1,4 @@
-# Conversion Workshop and Compressatorium (Phase 5C, version 0.7.0 preview)
+# Conversion Workshop and Compressatorium (v1.0.0)
 
 Phase 5C adds a Conversion Workshop to the Enhanced NAS: a persistent,
 queued converter that reads packages from the read-only `/library` mount
@@ -16,7 +16,7 @@ whole collection, and keep the originals until the outputs are checked.
 
 ## Upgrade and schema
 
-Version 0.7.0 preview migrates the SQLite catalog to schema 7, adding
+v1.0.0 migrates the SQLite catalog to schema 8 (from schema 7 in v0.7.0), adding
 `conversion_jobs`, `conversion_job_items` and `conversion_outputs`
 (job queue, per-disc items and the outputs inventory). Before upgrading,
 stop the service and back up the closed database file (and the rest of
@@ -219,3 +219,54 @@ the `/api/v1/conversion` prefix.
   modifies source packages, or touches signatures, licensing or DRM.
   Converted GOD packages carry an unsigned header, like iso2god-rs
   output.
+
+
+## Compressatorium capabilities (v1.0.0)
+
+Compressatorium reports tool plugin ids from `GET /api/tools`.
+The Xbox trim tool id is `xiso` (mode `xiso_rewrite`). ISO to ZAR
+is provided by the `rom_converto` tool (mode `zar_compress`),
+added in Compressatorium v4.6.0. Earlier GODsend versions looked
+for a `zar` tool id, so ZAR stayed grayed out against a working
+v4.6.0 instance; v1.0.0 maps the real tool ids.
+
+The workshop shows each capability as connected, configured,
+available or unsupported, with a reason when unavailable:
+unsupported version, tool reported unavailable (missing binary or
+prerequisites), missing path mapping, invalid credentials, or
+provider unavailable. Provider selection (Native or
+Compressatorium) is offered per route where both exist. Route
+availability refreshes after saving settings or testing the
+connection.
+
+TrueNAS configuration: run Compressatorium as its own app with a
+dedicated staging dataset mounted as one of its volumes. Mount
+that same dataset into GODsend under its workspace or output area
+and add the path mapping (GODsend local path to Compressatorium
+remote path) in the workshop settings, then run the mapping and
+connection tests. Never share the original library with
+Compressatorium. Neither app needs privileged mode or Docker
+socket access.
+
+Manual live-test procedure (not automated): with Compressatorium
+4.6.0 or newer running and the staging dataset shared both ways,
+save the URL and token in GODsend, test the connection, and
+confirm both ISO to XISO (external) and ISO to ZAR show available.
+Convert one small ISO to ZAR, watch the job in the Jobs page, and
+confirm the `.zar` output appears in the output inventory with
+provenance. Cancel a second job mid-run and confirm the external
+job stops. Record the Compressatorium version shown in GODsend.
+
+## Chained conversions and outputs (v1.0.0)
+
+Completed outputs and imported original ISOs can be selected as
+sources for later conversions without moving them into the
+library, for example GOD to reconstructed ISO to ZAR, or extracted
+XEX to XISO. Provenance chains are preserved. The output inventory
+is searchable, shows game, Title ID, Media ID, disc, edition and
+state (present, missing or modified), and supports re-verify,
+convert again, and safe removal of generated outputs only with
+explicit confirmation. Original, reconstructed, trimmed and
+extracted formats stay clearly separated. Conversion progress
+reports stages: Preparing, Validating source, Converting,
+Verifying, Publishing, Completed.

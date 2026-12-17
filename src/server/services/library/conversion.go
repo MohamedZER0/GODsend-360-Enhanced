@@ -28,9 +28,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -57,18 +59,28 @@ var (
 // the API; CompressatoriumToken here is write-only input (empty keeps
 // the saved token).
 type ConversionSettings struct {
-	Concurrency      int     // 1..4, default 1
-	CPULimit         float64 // cores, 0 = no explicit limit
-	MemoryLimitMB    int     // 0 = no explicit limit
-	AutoVerify       bool
-	Compressatorium  CompressatoriumSettings
-	LastTestOK       bool
-	LastTestError    string
-	LastTestVersion  string
-	Capabilities     []string
-	HasToken         bool
-	compressToken    string // internal: resolved secret, never serialized
-	compressTokenSet bool
+	Concurrency   int     // 1..4, default 1
+	CPULimit      float64 // cores, 0 = no explicit limit
+	MemoryLimitMB int     // 0 = no explicit limit
+	AutoVerify    bool
+	// HumanReadableNames names single-file/folder outputs
+	// "Game Name (TitleID) Disc N.ext" instead of the deterministic
+	// TitleID-MediaID scheme. Default off (existing naming). GOD
+	// packages always keep the Aurora TitleID/00007000/MediaID layout.
+	HumanReadableNames bool
+	// ISOArchive is the separate original-ISO Internet Archive
+	// allowlist (distinct from the title-update allowlist).
+	ISOArchiveEnabled bool
+	ISOArchiveItems   []string
+	Compressatorium   CompressatoriumSettings
+	LastTestOK        bool
+	LastTestError     string
+	LastTestVersion   string
+	Capabilities      []string
+	CapabilityDetails []CompressatoriumCapability
+	HasToken          bool
+	compressToken     string // internal: resolved secret, never serialized
+	compressTokenSet  bool
 }
 
 // CompressatoriumSettings is the operator configuration for the
@@ -90,7 +102,8 @@ type CompressatoriumPathMapping struct {
 func DefaultConversionSettings() ConversionSettings {
 	return ConversionSettings{
 		Concurrency: 1, AutoVerify: true,
-		Capabilities: []string{},
+		Capabilities: []string{}, CapabilityDetails: []CompressatoriumCapability{},
+		ISOArchiveItems: []string{},
 		Compressatorium: CompressatoriumSettings{
 			PathMappings: []CompressatoriumPathMapping{},
 		},
@@ -116,15 +129,21 @@ func (s ConversionSettings) EffectiveConcurrency() int {
 	return n
 }
 
+var isoArchiveItemID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
 const (
-	settingConversionConcurrency  = "conversion_concurrency"
-	settingConversionCPULimit     = "conversion_cpu_limit"
-	settingConversionMemoryLimit  = "conversion_memory_limit_mb"
-	settingConversionAutoVerify   = "conversion_auto_verify"
-	settingConversionPathMappings = "conversion_compressatorium_path_mappings"
-	settingConversionCapabilities = "conversion_compressatorium_capabilities"
-	settingConversionLastTest     = "conversion_compressatorium_last_test"
-	compressatoriumProviderName   = "compressatorium"
+	settingConversionConcurrency      = "conversion_concurrency"
+	settingConversionCPULimit         = "conversion_cpu_limit"
+	settingConversionMemoryLimit      = "conversion_memory_limit_mb"
+	settingConversionAutoVerify       = "conversion_auto_verify"
+	settingConversionPathMappings     = "conversion_compressatorium_path_mappings"
+	settingConversionCapabilities     = "conversion_compressatorium_capabilities"
+	settingConversionCapabilityDetail = "conversion_compressatorium_capability_details"
+	settingConversionLastTest         = "conversion_compressatorium_last_test"
+	settingConversionHumanNames       = "conversion_human_readable_names"
+	settingISOArchiveEnabled          = "conversion_iso_archive_enabled"
+	settingISOArchiveItems            = "conversion_iso_archive_items"
+	compressatoriumProviderName       = "compressatorium"
 )
 
 // ConversionSettings reads persisted settings, applying defaults.
@@ -165,6 +184,24 @@ func (i *Index) ConversionSettings(ctx context.Context) (ConversionSettings, err
 		var caps []string
 		if json.Unmarshal([]byte(v), &caps) == nil && caps != nil {
 			s.Capabilities = caps
+		}
+	}
+	if v, ok := get(settingConversionCapabilityDetail); ok {
+		var details []CompressatoriumCapability
+		if json.Unmarshal([]byte(v), &details) == nil && details != nil {
+			s.CapabilityDetails = details
+		}
+	}
+	if v, ok := get(settingConversionHumanNames); ok {
+		s.HumanReadableNames = v == "1"
+	}
+	if v, ok := get(settingISOArchiveEnabled); ok {
+		s.ISOArchiveEnabled = v == "1"
+	}
+	if v, ok := get(settingISOArchiveItems); ok {
+		var items []string
+		if json.Unmarshal([]byte(v), &items) == nil && items != nil {
+			s.ISOArchiveItems = items
 		}
 	}
 	if v, ok := get(settingConversionLastTest); ok {
@@ -215,6 +252,10 @@ func (e *ConversionEngine) SetConversionSettings(ctx context.Context, s Conversi
 	if err != nil {
 		return ConversionSettings{}, err
 	}
+	isoItems, err := validateISOArchiveItems(s.ISOArchiveItems)
+	if err != nil {
+		return ConversionSettings{}, err
+	}
 	current, err := e.idx.ConversionSettings(ctx)
 	if err != nil {
 		return ConversionSettings{}, err
@@ -233,6 +274,17 @@ func (e *ConversionEngine) SetConversionSettings(ctx context.Context, s Conversi
 	if err != nil {
 		return ConversionSettings{}, err
 	}
+	isoItemsJSON, err := json.Marshal(isoItems)
+	if err != nil {
+		return ConversionSettings{}, err
+	}
+	humanNames, isoEnabled := "0", "0"
+	if s.HumanReadableNames {
+		humanNames = "1"
+	}
+	if s.ISOArchiveEnabled {
+		isoEnabled = "1"
+	}
 	autoVerify := "0"
 	if s.AutoVerify {
 		autoVerify = "1"
@@ -248,6 +300,9 @@ func (e *ConversionEngine) SetConversionSettings(ctx context.Context, s Conversi
 		settingConversionMemoryLimit:  strconv.Itoa(s.MemoryLimitMB),
 		settingConversionAutoVerify:   autoVerify,
 		settingConversionPathMappings: string(mappingsJSON),
+		settingConversionHumanNames:   humanNames,
+		settingISOArchiveEnabled:      isoEnabled,
+		settingISOArchiveItems:        string(isoItemsJSON),
 	} {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO app_settings(key,value) VALUES(?,?)
 		 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value); err != nil {
@@ -256,7 +311,7 @@ func (e *ConversionEngine) SetConversionSettings(ctx context.Context, s Conversi
 	}
 	if current.Compressatorium.BaseURL != baseURL {
 		// A different service must re-prove its capabilities.
-		for _, key := range []string{settingConversionCapabilities, settingConversionLastTest} {
+		for _, key := range []string{settingConversionCapabilities, settingConversionCapabilityDetail, settingConversionLastTest} {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM app_settings WHERE key=?", key); err != nil {
 				return ConversionSettings{}, err
 			}
@@ -265,7 +320,47 @@ func (e *ConversionEngine) SetConversionSettings(ctx context.Context, s Conversi
 	if err := tx.Commit(); err != nil {
 		return ConversionSettings{}, err
 	}
-	return e.idx.ConversionSettings(ctx)
+	saved, err := e.idx.ConversionSettings(ctx)
+	if err != nil {
+		return ConversionSettings{}, err
+	}
+	// Refresh persisted Compressatorium capabilities after a settings
+	// save so route availability reflects the new config immediately.
+	// A failed refresh is recorded as last-test state, not a save error.
+	if saved.Compressatorium.Enabled && saved.Compressatorium.BaseURL != "" && e.resolve != nil {
+		refreshCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		_, _ = e.TestCompressatorium(refreshCtx)
+		cancel()
+		if refreshed, err := e.idx.ConversionSettings(ctx); err == nil {
+			saved = refreshed
+		}
+	}
+	return saved, nil
+}
+
+// validateISOArchiveItems validates the separate original-ISO
+// allowlist shape (same identifier shape as title updates, separate
+// authorization). Owning a game is not authorization to download it.
+func validateISOArchiveItems(items []string) ([]string, error) {
+	if len(items) > 32 {
+		return nil, ErrConversionInvalidSettings
+	}
+	out := []string{}
+	seen := map[string]bool{}
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if !isoArchiveItemID.MatchString(item) {
+			return nil, ErrConversionInvalidSettings
+		}
+		if !seen[item] {
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	return out, nil
 }
 
 // ValidateCompressatoriumBaseURL accepts an operator-configured
@@ -307,6 +402,7 @@ func (e *ConversionEngine) validatePathMappings(mappings []CompressatoriumPathMa
 		local := filepath.Clean(strings.TrimSpace(m.Local))
 		remote := path.Clean(strings.TrimSpace(strings.ReplaceAll(m.Remote, "\\", "/")))
 		if !filepath.IsAbs(local) || len(local) > 512 || !path.IsAbs(remote) || len(remote) > 512 ||
+			remote == "/" || strings.Contains(remote, "//") ||
 			strings.Contains(local, "\x00") || strings.Contains(remote, "\x00") {
 			return nil, ErrConversionInvalidSettings
 		}
@@ -372,31 +468,35 @@ type ConversionJob struct {
 
 // ConversionJobItem is one source package in a job, with provenance.
 type ConversionJobItem struct {
-	ID           int64
-	JobID        int64
-	PackageID    int64
-	Route        string
-	Status       string // pending, running, completed, failed, skipped
-	Name         string
-	TitleID      string
-	MediaID      string
-	Disc         int
-	Discs        int
-	Edition      string
-	SourceName   string
-	SourceKind   string
-	BytesDone    int64
-	BytesTotal   int64
-	SpeedBPS     int64
-	OutputName   string
-	OutputSize   int64
-	OutputFormat string
-	SHA256       string
-	ErrorKind    string
-	ErrorMessage string
-	Notes        string
-	Attempts     int
-	UpdatedMS    int64
+	ID             int64
+	JobID          int64
+	PackageID      int64
+	SourceOutputID int64  // set when converting a previous output
+	Provider       string // native | compressatorium | internet-archive
+	Route          string
+	Status         string // pending, running, completed, failed, skipped
+	Stage          string // preparing|validating|converting|verifying|publishing|completed
+	Percent        int    // stage-weighted 0-100 (never 100 before completed)
+	Name           string
+	TitleID        string
+	MediaID        string
+	Disc           int
+	Discs          int
+	Edition        string
+	SourceName     string
+	SourceKind     string
+	BytesDone      int64
+	BytesTotal     int64
+	SpeedBPS       int64
+	OutputName     string
+	OutputSize     int64
+	OutputFormat   string
+	SHA256         string
+	ErrorKind      string
+	ErrorMessage   string
+	Notes          string
+	Attempts       int
+	UpdatedMS      int64
 }
 
 // ConversionOutput is one inventoried file/folder in the output area.
@@ -416,6 +516,14 @@ type ConversionOutput struct {
 	SourceName      string
 	Verified        bool
 	CreatedMS       int64
+	GameName        string
+	Edition         string
+	Region          string
+	ParentOutputID  int64
+	SourceFormat    string
+	State           string // present | missing | modified
+	VerifiedMS      int64
+	Routes          []string // routes valid from this output's format
 }
 
 // ConversionSourceInfo is one convertible catalog package.
@@ -439,6 +547,10 @@ type ConversionSourceInfo struct {
 // this source kind).
 type ConversionPlanItem struct {
 	PackageID      int64
+	OutputID       int64 // set for output-sourced items
+	Provider       string
+	SourceFormat   string
+	GameName       string
 	Name           string
 	TitleID        string
 	MediaID        string
@@ -456,6 +568,18 @@ type ConversionPlan struct {
 	TotalEstimatedBytes int64
 	Destination         string
 	Warnings            []string
+	Provider            string
+}
+
+// ConversionPlanRequest selects package and/or previous-output
+// sources for one route. Provider is explicit: "" or "native"
+// (default) or "compressatorium" (iso-to-xiso / iso-to-zar only).
+// There is no silent native fallback for a compressatorium request.
+type ConversionPlanRequest struct {
+	PackageIDs []int64
+	OutputIDs  []int64
+	Route      ConversionRoute
+	Provider   string
 }
 
 // ConversionImport is one operator-placed ISO in /downloads/imports.
@@ -479,6 +603,9 @@ type ConversionSummary struct {
 	Routes             []ConversionRouteInfo
 	Settings           ConversionSettings
 	Stats              ConversionStats
+	// CompressatoriumState: connected|configured|available|unsupported
+	CompressatoriumState string
+	MappingStatuses      []CompressatoriumMappingStatus
 }
 
 type ConversionStats struct {
@@ -531,6 +658,11 @@ func conversionJobProgress(j ConversionJob) (int, int64) {
 		return 100, eta
 	default:
 		percent := int(j.BytesDone * 100 / j.BytesTotal)
+		// Never sit at 100% while verifying/publishing: only a
+		// completed job reports 100.
+		if j.Status != "completed" {
+			percent = min(percent, 99)
+		}
 		return min(max(percent, 0), 100), eta
 	}
 }
@@ -569,7 +701,7 @@ func (e *ConversionEngine) JobItems(ctx context.Context, jobID int64) ([]Convers
 	if _, err := e.idx.conversionJob(ctx, jobID); err != nil {
 		return nil, err
 	}
-	rows, err := e.idx.db.QueryContext(ctx, `SELECT id,job_id,package_id,route,status,name,title_id,media_id,
+	rows, err := e.idx.db.QueryContext(ctx, `SELECT id,job_id,package_id,source_output_id,provider,stage,route,status,name,title_id,media_id,
 	 disc,discs,edition,source_name,source_kind,bytes_done,bytes_total,speed_bps,output_name,output_size,
 	 output_format,sha256,error_kind,error_message,notes,attempts,updated_ms
 	 FROM conversion_job_items WHERE job_id=? ORDER BY id`, jobID)
@@ -580,16 +712,49 @@ func (e *ConversionEngine) JobItems(ctx context.Context, jobID int64) ([]Convers
 	out := []ConversionJobItem{}
 	for rows.Next() {
 		var item ConversionJobItem
-		if err := rows.Scan(&item.ID, &item.JobID, &item.PackageID, &item.Route, &item.Status,
+		if err := rows.Scan(&item.ID, &item.JobID, &item.PackageID, &item.SourceOutputID,
+			&item.Provider, &item.Stage, &item.Route, &item.Status,
 			&item.Name, &item.TitleID, &item.MediaID, &item.Disc, &item.Discs, &item.Edition,
 			&item.SourceName, &item.SourceKind, &item.BytesDone, &item.BytesTotal, &item.SpeedBPS,
 			&item.OutputName, &item.OutputSize, &item.OutputFormat, &item.SHA256,
 			&item.ErrorKind, &item.ErrorMessage, &item.Notes, &item.Attempts, &item.UpdatedMS); err != nil {
 			return nil, err
 		}
+		item.Percent = conversionItemPercent(item)
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// conversionItemPercent is stage-weighted so progress never sits at
+// 100% during verifying/publishing.
+func conversionItemPercent(item ConversionJobItem) int {
+	if item.Status == "completed" || item.Stage == "completed" {
+		return 100
+	}
+	switch item.Stage {
+	case "preparing":
+		return 2
+	case "validating":
+		return 5
+	case "verifying":
+		return 97
+	case "publishing":
+		return 99
+	case "converting":
+		if item.BytesTotal > 0 {
+			return 5 + int(min(max(item.BytesDone, 0), item.BytesTotal)*90/item.BytesTotal)
+		}
+		return 50
+	default:
+		if item.Status == "pending" {
+			return 0
+		}
+		if item.BytesTotal > 0 {
+			return min(int(item.BytesDone*95/item.BytesTotal), 95)
+		}
+		return 0
+	}
 }
 
 // Outputs lists the inventoried output area contents, newest first.
@@ -600,9 +765,74 @@ func (e *ConversionEngine) Outputs(ctx context.Context, limit int) ([]Conversion
 	return e.queryOutputs(ctx, "", nil, limit)
 }
 
+// ConversionOutputQuery filters the outputs inventory.
+type ConversionOutputQuery struct {
+	Search string // game name, output name, title/media id, edition
+	Format string
+	State  string // present|missing|modified
+	Limit  int
+	Offset int
+}
+
+// SearchOutputs lists outputs matching the filters, with live
+// present/missing/modified state annotation.
+func (e *ConversionEngine) SearchOutputs(ctx context.Context, q ConversionOutputQuery) ([]ConversionOutput, error) {
+	if q.Limit < 1 || q.Limit > 1000 {
+		q.Limit = 500
+	}
+	if q.Offset < 0 {
+		q.Offset = 0
+	}
+	where := []string{}
+	args := []any{}
+	if q.Format != "" {
+		where = append(where, "format=?")
+		args = append(args, q.Format)
+	}
+	if q.Search != "" {
+		like := "%" + strings.ToLower(q.Search) + "%"
+		where = append(where, "(lower(game_name) LIKE ? OR lower(name) LIKE ? OR lower(title_id) LIKE ? OR lower(media_id) LIKE ? OR lower(edition) LIKE ? OR lower(source_name) LIKE ?)")
+		for range 6 {
+			args = append(args, like)
+		}
+	}
+	clause := ""
+	if len(where) > 0 {
+		clause = "WHERE " + strings.Join(where, " AND ")
+	}
+	// State is computed from the filesystem, so fetch a bounded
+	// superset then filter/page in memory.
+	fetch := q.Limit + q.Offset
+	if q.State != "" {
+		fetch = 5000
+	}
+	outs, err := e.queryOutputs(ctx, clause, args, fetch)
+	if err != nil {
+		return nil, err
+	}
+	if q.State != "" {
+		filtered := outs[:0]
+		for _, o := range outs {
+			if o.State == q.State {
+				filtered = append(filtered, o)
+			}
+		}
+		outs = filtered
+	}
+	if q.Offset >= len(outs) {
+		return []ConversionOutput{}, nil
+	}
+	outs = outs[q.Offset:]
+	if len(outs) > q.Limit {
+		outs = outs[:q.Limit]
+	}
+	return outs, nil
+}
+
 func (e *ConversionEngine) queryOutputs(ctx context.Context, where string, args []any, limit int) ([]ConversionOutput, error) {
 	rows, err := e.idx.db.QueryContext(ctx, `SELECT id,name,format,route,title_id,media_id,disc,discs,size,
-	 sha256,source_package_id,source_name,verified,created_ms FROM conversion_outputs `+where+
+	 sha256,source_package_id,source_name,verified,created_ms,game_name,edition,region,
+	 parent_output_id,source_format,state,verified_ms FROM conversion_outputs `+where+
 		` ORDER BY created_ms DESC,id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
@@ -613,23 +843,40 @@ func (e *ConversionEngine) queryOutputs(ctx context.Context, where string, args 
 		var o ConversionOutput
 		if err := rows.Scan(&o.ID, &o.Name, &o.Format, &o.Route, &o.TitleID, &o.MediaID,
 			&o.Disc, &o.Discs, &o.Size, &o.SHA256, &o.SourcePackageID, &o.SourceName,
-			&o.Verified, &o.CreatedMS); err != nil {
+			&o.Verified, &o.CreatedMS, &o.GameName, &o.Edition, &o.Region,
+			&o.ParentOutputID, &o.SourceFormat, &o.State, &o.VerifiedMS); err != nil {
 			return nil, err
 		}
+		o.Routes = routesForOutputFormat(o.Format)
 		out = append(out, o)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for n := range out {
+		e.annotateOutputState(ctx, &out[n])
+	}
+	return out, nil
 }
 
 func (e *ConversionEngine) recordOutput(ctx context.Context, o ConversionOutput) (ConversionOutput, error) {
 	if o.CreatedMS == 0 {
 		o.CreatedMS = tuNowMS()
 	}
+	if o.State == "" {
+		o.State = "present"
+	}
+	if o.Verified && o.VerifiedMS == 0 {
+		o.VerifiedMS = o.CreatedMS
+	}
 	res, err := e.idx.db.ExecContext(ctx, `INSERT INTO conversion_outputs
-	 (name,format,route,title_id,media_id,disc,discs,size,sha256,source_package_id,source_name,verified,created_ms)
-	 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	 (name,format,route,title_id,media_id,disc,discs,size,sha256,source_package_id,source_name,verified,created_ms,
+	  game_name,edition,region,parent_output_id,source_format,state,verified_ms)
+	 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		o.Name, o.Format, o.Route, o.TitleID, o.MediaID, o.Disc, o.Discs, o.Size, o.SHA256,
-		o.SourcePackageID, o.SourceName, o.Verified, o.CreatedMS)
+		o.SourcePackageID, o.SourceName, o.Verified, o.CreatedMS,
+		o.GameName, o.Edition, o.Region, o.ParentOutputID, o.SourceFormat, o.State, o.VerifiedMS)
 	if err != nil {
 		return o, err
 	}
@@ -671,6 +918,20 @@ func ConversionErrorMessage(kind string) string {
 		return "An output with this name already exists and was not overwritten."
 	case "compressatorium_unavailable":
 		return "The external Compressatorium service is unavailable."
+	case "invalid_credentials":
+		return "Compressatorium rejected the configured token."
+	case "provider_unavailable":
+		return "The external provider is unreachable."
+	case "missing_binary":
+		return "Compressatorium reported the tool unavailable: missing binary or prerequisites."
+	case "unsupported_version":
+		return "This Compressatorium version does not provide that tool; ZAR requires v4.6.0 or newer."
+	case "missing_mapping":
+		return "Configure Compressatorium shared-directory path mappings first."
+	case "iso_archive_disabled":
+		return "Original ISO acquisition is disabled or no items are allowlisted. Owning a game is not authorization to download it; only allowlist items you are authorized to obtain."
+	case "iso_integrity_failed":
+		return "The downloaded ISO failed size/hash/identity verification and was not published."
 	case "compressatorium_failed":
 		return "Compressatorium reported that the job failed."
 	case "interrupted":
@@ -692,22 +953,135 @@ func sanitizeConversionText(s string, max int) string {
 	return s
 }
 
-// routeAvailableNow reports registry availability adjusted for the
-// Compressatorium-backed ZAR route.
-func routeAvailableNow(info ConversionRouteInfo, settings ConversionSettings) (bool, string) {
-	if info.Route == RouteISOToZAR {
-		if settings.Compressatorium.Enabled && slices.Contains(settings.Capabilities, "iso-to-zar") {
-			if len(settings.Compressatorium.PathMappings) == 0 {
-				return false, "Configure Compressatorium shared-directory path mappings first."
-			}
-			return true, ""
-		}
-		if !settings.Compressatorium.Enabled {
-			return false, "ZAR requires the external Compressatorium service (disabled)."
-		}
-		return false, "Compressatorium has not reported ZAR capability; run a connection test."
+// capabilityRouteFor maps a conversion route to the Compressatorium
+// capability id that serves it, or "" when Compressatorium cannot.
+func capabilityRouteFor(route ConversionRoute) string {
+	switch route {
+	case RouteISOToZAR:
+		return "iso-to-zar"
+	case RouteISOToXISO:
+		return "iso-to-xiso-external"
 	}
-	return info.Available, info.UnavailableReason
+	return ""
+}
+
+// compressatoriumOption evaluates the external provider for one route.
+func compressatoriumOption(route ConversionRoute, settings ConversionSettings) ConversionProviderOption {
+	opt := ConversionProviderOption{Provider: "compressatorium", State: "unsupported"}
+	capRoute := capabilityRouteFor(route)
+	if capRoute == "" {
+		opt.ReasonKind = "unsupported_version"
+		opt.Reason = "Compressatorium does not provide this route."
+		return opt
+	}
+	if settings.Compressatorium.BaseURL == "" {
+		opt.ReasonKind = "not_configured"
+		opt.Reason = "Compressatorium is not configured."
+		return opt
+	}
+	opt.State = "configured"
+	if !settings.Compressatorium.Enabled {
+		opt.ReasonKind = "disabled"
+		opt.Reason = "Compressatorium is disabled."
+		return opt
+	}
+	if settings.LastTestError != "" && !settings.LastTestOK {
+		opt.ReasonKind = settings.LastTestError
+		opt.Reason = ConversionErrorMessage(settings.LastTestError)
+		if opt.Reason == "" || strings.HasPrefix(opt.Reason, "The conversion failed") {
+			opt.Reason = "Compressatorium connection test failed; run a connection test."
+			opt.ReasonKind = "provider_unavailable"
+		}
+		return opt
+	}
+	var detail *CompressatoriumCapability
+	for n := range settings.CapabilityDetails {
+		if settings.CapabilityDetails[n].Route == capRoute {
+			detail = &settings.CapabilityDetails[n]
+		}
+	}
+	available := slices.Contains(settings.Capabilities, capRoute)
+	if detail != nil {
+		available = detail.Available
+	}
+	if !settings.LastTestOK && detail == nil {
+		opt.ReasonKind = "provider_unavailable"
+		opt.Reason = "Compressatorium has not reported capabilities; run a connection test."
+		return opt
+	}
+	opt.State = "connected"
+	if !available {
+		if detail != nil && detail.ReasonKind != "" {
+			opt.ReasonKind, opt.Reason = detail.ReasonKind, detail.Reason
+			if detail.ReasonKind == "unsupported_version" {
+				opt.State = "unsupported"
+			}
+		} else {
+			opt.ReasonKind = "unsupported_version"
+			opt.Reason = "Compressatorium has not reported this capability."
+			opt.State = "unsupported"
+		}
+		return opt
+	}
+	if len(settings.Compressatorium.PathMappings) == 0 {
+		opt.ReasonKind = "missing_mapping"
+		opt.Reason = "Configure Compressatorium shared-directory path mappings first."
+		return opt
+	}
+	opt.Available = true
+	opt.State = "available"
+	return opt
+}
+
+// routeProviders lists provider options for a route.
+func routeProviders(info ConversionRouteInfo, settings ConversionSettings) []ConversionProviderOption {
+	native := ConversionProviderOption{Provider: "native", Available: info.Available, State: "available"}
+	if !info.Available {
+		native.State = "unsupported"
+		native.ReasonKind = "unsupported_version"
+		native.Reason = info.UnavailableReason
+	}
+	if capabilityRouteFor(info.Route) == "" {
+		return []ConversionProviderOption{native}
+	}
+	return []ConversionProviderOption{native, compressatoriumOption(info.Route, settings)}
+}
+
+// normalizeProvider validates an explicit provider selection.
+// Default is native; iso-to-zar has no native writer so its default
+// (and only) provider is compressatorium.
+func normalizeProvider(route ConversionRoute, provider string) (string, error) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	switch provider {
+	case "":
+		if route == RouteISOToZAR {
+			return "compressatorium", nil
+		}
+		return "native", nil
+	case "native":
+		if route == RouteISOToZAR {
+			return "", ErrConversionRouteUnavailable
+		}
+		return "native", nil
+	case "compressatorium":
+		if capabilityRouteFor(route) == "" {
+			return "", ErrConversionRouteUnavailable
+		}
+		return "compressatorium", nil
+	default:
+		return "", ErrConversionInvalid
+	}
+}
+
+// routeAvailableNow reports whether a route can run with the given
+// provider under current settings.
+func routeAvailableNow(info ConversionRouteInfo, settings ConversionSettings, provider string) (bool, string, string) {
+	for _, opt := range routeProviders(info, settings) {
+		if opt.Provider == provider {
+			return opt.Available, opt.Reason, opt.ReasonKind
+		}
+	}
+	return false, "Unknown provider.", "unsupported_version"
 }
 
 // Summary aggregates storage availability, routes, settings and stats.
@@ -721,13 +1095,28 @@ func (e *ConversionEngine) Summary(ctx context.Context) (ConversionSummary, erro
 	downloadsOK, _, _ := e.dirStatus(e.opts.DownloadsDir)
 	routes := ConversionRoutes()
 	for n := range routes {
-		routes[n].Available, routes[n].UnavailableReason = routeAvailableNow(routes[n], settings)
+		routes[n].Providers = routeProviders(routes[n], settings)
+		// Route-level availability = any provider can run it.
+		routes[n].Available = false
+		routes[n].UnavailableReason, routes[n].ReasonKind = "", ""
+		for _, opt := range routes[n].Providers {
+			if opt.Available {
+				routes[n].Available = true
+				routes[n].UnavailableReason, routes[n].ReasonKind = "", ""
+				break
+			}
+			if routes[n].UnavailableReason == "" && opt.Reason != "" {
+				routes[n].UnavailableReason, routes[n].ReasonKind = opt.Reason, opt.ReasonKind
+			}
+		}
 	}
 	summary := ConversionSummary{
 		WorkspaceAvailable: workspaceOK, OutputAvailable: outputOK,
 		DownloadsAvailable: downloadsOK,
 		WorkspaceFreeBytes: workspaceFree, OutputFreeBytes: outputFree,
 		Routes: routes, Settings: settings,
+		CompressatoriumState: compressatoriumState(settings),
+		MappingStatuses:      e.mappingStatuses(settings, false),
 	}
 	err = e.idx.db.QueryRowContext(ctx, `SELECT
 	 coalesce(sum(status='pending'),0),coalesce(sum(status='running'),0),
@@ -741,6 +1130,27 @@ func (e *ConversionEngine) Summary(ctx context.Context) (ConversionSummary, erro
 		"SELECT count(*),coalesce(sum(size),0) FROM conversion_outputs").
 		Scan(&summary.Stats.Outputs, &summary.Stats.OutputBytes)
 	return summary, err
+}
+
+func compressatoriumState(settings ConversionSettings) string {
+	zar := compressatoriumOption(RouteISOToZAR, settings)
+	xiso := compressatoriumOption(RouteISOToXISO, settings)
+	for _, opt := range []ConversionProviderOption{zar, xiso} {
+		if opt.State == "available" {
+			return "available"
+		}
+	}
+	for _, opt := range []ConversionProviderOption{zar, xiso} {
+		if opt.State == "connected" {
+			return "connected"
+		}
+	}
+	for _, opt := range []ConversionProviderOption{zar, xiso} {
+		if opt.State == "configured" {
+			return "configured"
+		}
+	}
+	return "unsupported"
 }
 
 // sourceFormat maps a catalog kind to the format taxonomy.
@@ -895,6 +1305,55 @@ func predictedOutputName(route ConversionRoute, titleID, mediaID string, disc, d
 	return ""
 }
 
+// sanitizeGameNameForFile makes a game name safe as one path component.
+func sanitizeGameNameForFile(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r < 0x20 || r == 0x7f || strings.ContainsRune(`/\\:*?"<>|`, r):
+			b.WriteRune(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Join(strings.Fields(b.String()), " ")
+	out = strings.Trim(out, ". ")
+	if len(out) > 120 {
+		out = strings.TrimSpace(out[:120])
+	}
+	return out
+}
+
+// outputNameFor predicts the output name honoring the human-readable
+// naming setting. GOD layout is never renamed. Collision handling is
+// fail-closed at plan/publish time.
+func outputNameFor(settings ConversionSettings, route ConversionRoute, gameName, titleID, mediaID string, disc, discs int) string {
+	deterministic := predictedOutputName(route, titleID, mediaID, disc, discs)
+	if !settings.HumanReadableNames || deterministic == "" ||
+		route == RouteISOToGOD || route == RouteXEXToGOD {
+		return deterministic
+	}
+	name := sanitizeGameNameForFile(gameName)
+	if name == "" {
+		return deterministic
+	}
+	stem := fmt.Sprintf("%s (%s)", name, titleID)
+	if disc > 0 {
+		stem += fmt.Sprintf(" Disc %d", disc)
+	}
+	switch route {
+	case RouteGODToISO:
+		return stem + ".iso"
+	case RouteISOToXISO, RouteXEXToXISO:
+		return stem + ".xiso.iso"
+	case RouteISOToZAR:
+		return stem + ".zar"
+	case RouteGODToXEX, RouteISOToXEX:
+		return stem
+	}
+	return deterministic
+}
+
 // estimateBytes approximates output size from a probe (or catalog
 // size when probing failed).
 func estimateBytes(route ConversionRoute, item Item, probe ConversionProbe, probed bool) int64 {
@@ -933,25 +1392,94 @@ func routeWarnings(route ConversionRoute) []string {
 	return nil
 }
 
+// gameNameFor resolves a display game name: user/canonical title
+// correction first, then the fallback (package/output name).
+func (e *ConversionEngine) gameNameFor(ctx context.Context, titleID, fallback string) string {
+	if titleID != "" {
+		var user, canonical string
+		err := e.idx.db.QueryRowContext(ctx,
+			"SELECT user_title,canonical_title FROM title_metadata WHERE title_id=?", titleID).
+			Scan(&user, &canonical)
+		if err == nil {
+			if strings.TrimSpace(user) != "" {
+				return user
+			}
+			if strings.TrimSpace(canonical) != "" {
+				return canonical
+			}
+		}
+	}
+	return fallback
+}
+
+func (e *ConversionEngine) regionFor(ctx context.Context, titleID, fallback string) string {
+	if titleID != "" {
+		var region string
+		if err := e.idx.db.QueryRowContext(ctx,
+			"SELECT region FROM title_metadata WHERE title_id=?", titleID).Scan(&region); err == nil && region != "" {
+			return region
+		}
+	}
+	return ExtractRegion(fallback)
+}
+
+// routesForOutputFormat lists routes valid from an output format.
+func routesForOutputFormat(format string) []string {
+	switch format {
+	case string(FormatISOOriginal), string(FormatISOReconstructed), string(FormatXISOTrimmed):
+		return []string{string(RouteISOToGOD), string(RouteISOToXEX), string(RouteISOToXISO), string(RouteISOToZAR)}
+	case string(FormatXEXExtracted):
+		return []string{string(RouteXEXToXISO), string(RouteXEXToGOD)}
+	case string(FormatGOD):
+		return []string{string(RouteGODToISO), string(RouteGODToXEX)}
+	}
+	return []string{}
+}
+
+// outputSourceKind maps an output format to the core source kind.
+func outputSourceKind(format string) string {
+	switch format {
+	case string(FormatISOOriginal), string(FormatISOReconstructed), string(FormatXISOTrimmed):
+		return "iso"
+	case string(FormatXEXExtracted):
+		return "xex"
+	case string(FormatGOD):
+		return "god"
+	}
+	return ""
+}
+
 // Plan previews a conversion without writing anything.
 func (e *ConversionEngine) Plan(ctx context.Context, packageIDs []int64, route ConversionRoute) (ConversionPlan, error) {
+	return e.PlanWithOptions(ctx, ConversionPlanRequest{PackageIDs: packageIDs, Route: route})
+}
+
+// PlanWithOptions previews package- and/or output-sourced conversions
+// with an explicit provider selection.
+func (e *ConversionEngine) PlanWithOptions(ctx context.Context, req ConversionPlanRequest) (ConversionPlan, error) {
+	route := req.Route
 	info, ok := convRouteInfo(route)
 	if !ok {
 		return ConversionPlan{}, ErrConversionInvalidRoute
+	}
+	provider, err := normalizeProvider(route, req.Provider)
+	if err != nil {
+		return ConversionPlan{}, err
 	}
 	settings, err := e.idx.ConversionSettings(ctx)
 	if err != nil {
 		return ConversionPlan{}, err
 	}
-	if available, _ := routeAvailableNow(info, settings); !available {
+	if available, _, _ := routeAvailableNow(info, settings, provider); !available {
 		return ConversionPlan{}, ErrConversionRouteUnavailable
 	}
-	if len(packageIDs) == 0 || len(packageIDs) > 1000 {
+	total := len(req.PackageIDs) + len(req.OutputIDs)
+	if total == 0 || total > 1000 {
 		return ConversionPlan{}, ErrConversionInvalid
 	}
 	plan := ConversionPlan{
 		Items: []ConversionPlanItem{}, Destination: "/output",
-		Warnings: routeWarnings(route),
+		Warnings: routeWarnings(route), Provider: provider,
 	}
 	if ok, _, _ := e.dirStatus(e.opts.WorkspaceDir); !ok {
 		plan.Warnings = append(plan.Warnings, "The conversion workspace is unavailable; configure the workspace mount before converting.")
@@ -962,44 +1490,8 @@ func (e *ConversionEngine) Plan(ctx context.Context, packageIDs []int64, route C
 	if e.sameStoragePool() {
 		plan.Warnings = append(plan.Warnings, "Workspace and output share one storage pool; free-space checks account for workspace, intermediate images, staging copies and accumulated outputs together.")
 	}
-	seenIDs := map[int64]bool{}
 	seenNames := map[string]bool{}
-	for _, packageID := range packageIDs {
-		if packageID < 1 || seenIDs[packageID] {
-			return ConversionPlan{}, ErrConversionInvalid
-		}
-		seenIDs[packageID] = true
-		item, missing, err := e.idx.BrowsePackage(ctx, packageID)
-		if errors.Is(err, sql.ErrNoRows) || missing {
-			return ConversionPlan{}, ErrConversionSourceUnavailable
-		}
-		if err != nil {
-			return ConversionPlan{}, err
-		}
-		planItem := ConversionPlanItem{
-			PackageID: packageID, Name: item.Name, TitleID: item.TitleID,
-			MediaID: item.MediaID, Disc: int(item.Disc), Discs: int(item.Discs),
-			Route: string(route),
-		}
-		if planItem.Name == "" {
-			planItem.Name = path.Base(item.Path)
-		}
-		if item.Kind != info.SourceKind {
-			planItem.Conflict = fmt.Sprintf("route %s cannot convert a %s source", route, item.Kind)
-			plan.Items = append(plan.Items, planItem)
-			continue
-		}
-		probe, probeErr := e.probeItem(ctx, item)
-		probed := probeErr == nil
-		if probed {
-			planItem.TitleID, planItem.MediaID = probe.TitleID, probe.MediaID
-			planItem.Disc, planItem.Discs = probe.Disc, probe.Discs
-		} else {
-			plan.Warnings = append(plan.Warnings,
-				fmt.Sprintf("%s could not be probed; identity and size are estimates and conversion may fail.", planItem.Name))
-		}
-		planItem.EstimatedBytes = estimateBytes(route, item, probe, probed)
-		planItem.OutputName = predictedOutputName(route, planItem.TitleID, planItem.MediaID, planItem.Disc, planItem.Discs)
+	addConflictChecks := func(planItem *ConversionPlanItem) {
 		if planItem.OutputName == "" {
 			plan.Warnings = append(plan.Warnings,
 				fmt.Sprintf("%s has unknown identity until conversion; its output name cannot be predicted.", planItem.Name))
@@ -1012,7 +1504,82 @@ func (e *ConversionEngine) Plan(ctx context.Context, packageIDs []int64, route C
 			}
 		}
 		plan.TotalEstimatedBytes += planItem.EstimatedBytes
-		plan.Items = append(plan.Items, planItem)
+		plan.Items = append(plan.Items, *planItem)
+	}
+	seenIDs := map[int64]bool{}
+	for _, packageID := range req.PackageIDs {
+		if packageID < 1 || seenIDs[packageID] {
+			return ConversionPlan{}, ErrConversionInvalid
+		}
+		seenIDs[packageID] = true
+		item, missing, err := e.idx.BrowsePackage(ctx, packageID)
+		if errors.Is(err, sql.ErrNoRows) || missing {
+			return ConversionPlan{}, ErrConversionSourceUnavailable
+		}
+		if err != nil {
+			return ConversionPlan{}, err
+		}
+		planItem := ConversionPlanItem{
+			PackageID: packageID, Provider: provider, SourceFormat: sourceFormat(item.Kind),
+			Name: item.Name, TitleID: item.TitleID,
+			MediaID: item.MediaID, Disc: int(item.Disc), Discs: int(item.Discs),
+			Route: string(route),
+		}
+		if planItem.Name == "" {
+			planItem.Name = path.Base(item.Path)
+		}
+		planItem.GameName = e.gameNameFor(ctx, planItem.TitleID, planItem.Name)
+		if item.Kind != info.SourceKind {
+			planItem.Conflict = fmt.Sprintf("route %s cannot convert a %s source", route, item.Kind)
+			plan.Items = append(plan.Items, planItem)
+			continue
+		}
+		probe, probeErr := e.probeItem(ctx, item)
+		probed := probeErr == nil
+		if probed {
+			planItem.TitleID, planItem.MediaID = probe.TitleID, probe.MediaID
+			planItem.Disc, planItem.Discs = probe.Disc, probe.Discs
+			planItem.GameName = e.gameNameFor(ctx, planItem.TitleID, planItem.Name)
+		} else {
+			plan.Warnings = append(plan.Warnings,
+				fmt.Sprintf("%s could not be probed; identity and size are estimates and conversion may fail.", planItem.Name))
+		}
+		planItem.EstimatedBytes = estimateBytes(route, item, probe, probed)
+		planItem.OutputName = outputNameFor(settings, route, planItem.GameName, planItem.TitleID, planItem.MediaID, planItem.Disc, planItem.Discs)
+		addConflictChecks(&planItem)
+	}
+	seenOutputs := map[int64]bool{}
+	for _, outputID := range req.OutputIDs {
+		if outputID < 1 || seenOutputs[outputID] {
+			return ConversionPlan{}, ErrConversionInvalid
+		}
+		seenOutputs[outputID] = true
+		output, err := e.outputByID(ctx, outputID)
+		if err != nil {
+			return ConversionPlan{}, err
+		}
+		planItem := ConversionPlanItem{
+			OutputID: outputID, Provider: provider, SourceFormat: output.Format,
+			Name: output.Name, GameName: output.GameName, TitleID: output.TitleID,
+			MediaID: output.MediaID, Disc: output.Disc, Discs: output.Discs,
+			Route: string(route),
+		}
+		if planItem.GameName == "" {
+			planItem.GameName = e.gameNameFor(ctx, output.TitleID, output.SourceName)
+		}
+		if !slices.Contains(routesForOutputFormat(output.Format), string(route)) {
+			planItem.Conflict = fmt.Sprintf("route %s cannot convert a %s output", route, output.Format)
+			plan.Items = append(plan.Items, planItem)
+			continue
+		}
+		if output.State != "present" {
+			planItem.Conflict = fmt.Sprintf("source output is %s", output.State)
+			plan.Items = append(plan.Items, planItem)
+			continue
+		}
+		planItem.EstimatedBytes = estimateBytes(route, Item{Size: output.Size}, ConversionProbe{}, false)
+		planItem.OutputName = outputNameFor(settings, route, planItem.GameName, planItem.TitleID, planItem.MediaID, planItem.Disc, planItem.Discs)
+		addConflictChecks(&planItem)
 	}
 	return plan, nil
 }

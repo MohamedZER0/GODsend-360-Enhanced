@@ -124,27 +124,78 @@ func (f *conversionFixture) waitJob(t *testing.T, id int64) ConversionJob {
 	return ConversionJob{}
 }
 
-func TestConversionMigrationV6ToV7(t *testing.T) {
+func TestConversionMigrationV7ToV8(t *testing.T) {
 	root, data := t.TempDir(), t.TempDir()
 	putFixture(t, root, "a", []byte{1})
 	x := openFixture(t, data, root)
 	var version int
-	if err := x.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 7 {
+	if err := x.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 8 {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
-	if _, err := x.db.Exec("DROP TABLE conversion_job_items; DROP TABLE conversion_jobs; DROP TABLE conversion_outputs; PRAGMA user_version=6"); err != nil {
+	// Seed data, roll the schema back to a true schema-7 shape
+	// (drop schema-8 columns/table, user_version=7), then reopen and
+	// verify the 7->8 upgrade preserves rows/settings/artwork.
+	if _, err := x.db.Exec(`INSERT INTO app_settings(key,value) VALUES('conversion_concurrency','2');
+	 INSERT INTO artwork(title_id,kind,content_type,size,sha256,width,height,file_name,created_ms,fetched_ms)
+	 VALUES('4E4D080B','cover','image/jpeg',3,'abc',1,1,'a.jpg',1,1);
+	 INSERT INTO conversion_outputs(name,format,route,title_id,size,sha256,created_ms)
+	 VALUES('game.zar','zar','iso-to-zar','4E4D080B',10,'def',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.db.Exec(`DROP TABLE iso_candidates;
+	 ALTER TABLE conversion_job_items DROP COLUMN stage;
+	 ALTER TABLE conversion_job_items DROP COLUMN source_output_id;
+	 ALTER TABLE conversion_job_items DROP COLUMN provider;
+	 ALTER TABLE conversion_outputs DROP COLUMN game_name;
+	 ALTER TABLE conversion_outputs DROP COLUMN edition;
+	 ALTER TABLE conversion_outputs DROP COLUMN region;
+	 ALTER TABLE conversion_outputs DROP COLUMN parent_output_id;
+	 ALTER TABLE conversion_outputs DROP COLUMN source_format;
+	 ALTER TABLE conversion_outputs DROP COLUMN state;
+	 ALTER TABLE conversion_outputs DROP COLUMN verified_ms;
+	 PRAGMA user_version=7`); err != nil {
 		t.Fatal(err)
 	}
 	x.Close()
 	x = openFixture(t, data, root)
-	if err := x.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 7 {
+	if err := x.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 8 {
+		t.Fatalf("after 7->8 upgrade version=%d err=%v", version, err)
+	}
+	var setting, state string
+	if err := x.db.QueryRow("SELECT value FROM app_settings WHERE key='conversion_concurrency'").Scan(&setting); err != nil || setting != "2" {
+		t.Fatalf("setting lost: %q %v", setting, err)
+	}
+	if err := x.db.QueryRow("SELECT state FROM conversion_outputs WHERE name='game.zar'").Scan(&state); err != nil || state != "present" {
+		t.Fatalf("output row/state: %q %v", state, err)
+	}
+	var artwork int
+	if err := x.db.QueryRow("SELECT count(*) FROM artwork").Scan(&artwork); err != nil || artwork != 1 {
+		t.Fatalf("artwork lost: %d %v", artwork, err)
+	}
+	// True v6 -> v8 upgrade path.
+	if _, err := x.db.Exec("DROP TABLE iso_candidates; DROP TABLE conversion_job_items; DROP TABLE conversion_jobs; DROP TABLE conversion_outputs; PRAGMA user_version=6"); err != nil {
+		t.Fatal(err)
+	}
+	x.Close()
+	x = openFixture(t, data, root)
+	if err := x.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 8 {
 		t.Fatalf("after upgrade version=%d err=%v", version, err)
 	}
-	for _, table := range []string{"conversion_jobs", "conversion_job_items", "conversion_outputs"} {
+	for _, table := range []string{"conversion_jobs", "conversion_job_items", "conversion_outputs", "iso_candidates"} {
 		var name string
 		if err := x.db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&name); err != nil {
 			t.Fatalf("table %s missing after upgrade: %v", table, err)
 		}
+	}
+	for _, col := range []string{"stage", "source_output_id", "provider"} {
+		var name string
+		if err := x.db.QueryRow("SELECT name FROM pragma_table_info('conversion_job_items') WHERE name=?", col).Scan(&name); err != nil {
+			t.Fatalf("column %s missing: %v", col, err)
+		}
+	}
+	// Settings/artwork seeded before the v6 rollback survive.
+	if err := x.db.QueryRow("SELECT value FROM app_settings WHERE key='conversion_concurrency'").Scan(&setting); err != nil || setting != "2" {
+		t.Fatalf("setting lost in upgrade: %q %v", setting, err)
 	}
 }
 
@@ -468,7 +519,13 @@ type fakeCompressatorium struct {
 }
 
 func (f *fakeCompressatorium) Test(ctx context.Context) (CompressatoriumStatus, error) {
-	return CompressatoriumStatus{Version: "1.2.3", Capabilities: []string{"iso-to-zar", "iso-to-xiso-external"}}, nil
+	return CompressatoriumStatus{
+		Version: "4.6.0", Capabilities: []string{"iso-to-zar", "iso-to-xiso-external"},
+		Details: []CompressatoriumCapability{
+			{Route: "iso-to-zar", Tool: "rom_converto", Mode: "zar_compress", Available: true},
+			{Route: "iso-to-xiso-external", Tool: "xiso", Mode: "xiso_rewrite", Available: true},
+		},
+	}, nil
 }
 func (f *fakeCompressatorium) Submit(ctx context.Context, remotePath, mode string) (string, error) {
 	f.remoteSeen, f.modeSeen = remotePath, mode
@@ -476,6 +533,31 @@ func (f *fakeCompressatorium) Submit(ctx context.Context, remotePath, mode strin
 }
 func (f *fakeCompressatorium) Poll(ctx context.Context, jobID string) (CompressatoriumJobState, error) {
 	local := filepath.Join(f.workspace, filepath.FromSlash(strings.TrimPrefix(f.remoteSeen, "/shared/workspace/")))
+	if f.modeSeen == "xiso_rewrite" {
+		// Produce a real trimmed XISO with the native core, like the
+		// external service's rewrite would.
+		dest := filepath.Join(filepath.Dir(local), "rewritten")
+		if err := os.Mkdir(dest, 0755); err != nil {
+			return CompressatoriumJobState{}, err
+		}
+		result, err := Convert(ctx, ConversionSource{
+			Kind: "iso",
+			Open: func() (*os.File, error) { return os.Open(local) },
+		}, RouteISOToXISO, dest, nil)
+		if err != nil {
+			return CompressatoriumJobState{}, err
+		}
+		data, err := os.ReadFile(filepath.Join(dest, filepath.FromSlash(result.OutputPath)))
+		if err != nil {
+			return CompressatoriumJobState{}, err
+		}
+		rewritten := strings.TrimSuffix(local, ".xiso.iso") + ".rewritten.iso"
+		if err := os.WriteFile(rewritten, data, 0644); err != nil {
+			return CompressatoriumJobState{}, err
+		}
+		remote := "/shared/workspace/" + filepath.ToSlash(strings.TrimPrefix(rewritten, f.workspace+"/"))
+		return CompressatoriumJobState{Status: "completed", Progress: 100, OutputPath: remote}, nil
+	}
 	zar := strings.TrimSuffix(local, ".xiso.iso") + ".zar"
 	if err := os.WriteFile(zar, []byte("synthetic zar payload"), 0644); err != nil {
 		return CompressatoriumJobState{}, err
@@ -507,12 +589,13 @@ func TestConversionCompressatoriumZAR(t *testing.T) {
 	if _, err := f.engine.SetConversionSettings(t.Context(), settings, "tok"); err != nil {
 		t.Fatal(err)
 	}
-	// ZAR stays unavailable until a successful test reports capability.
-	if _, err := f.engine.Plan(t.Context(), []int64{f.ids["iso"]}, RouteISOToZAR); !errors.Is(err, ErrConversionRouteUnavailable) {
-		t.Fatalf("zar before test: %v", err)
+	// Saving settings refreshes persisted capabilities, so ZAR is
+	// available immediately after the save (fake reports capability).
+	if _, err := f.engine.Plan(t.Context(), []int64{f.ids["iso"]}, RouteISOToZAR); err != nil {
+		t.Fatalf("zar after settings-save refresh: %v", err)
 	}
 	result, err := f.engine.TestCompressatorium(t.Context())
-	if err != nil || !result.OK || result.Version != "1.2.3" || len(result.Capabilities) != 2 {
+	if err != nil || !result.OK || result.Version != "4.6.0" || len(result.Capabilities) != 2 {
 		t.Fatalf("test result: %+v %v", result, err)
 	}
 	summary, err := f.engine.Summary(t.Context())

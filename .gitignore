@@ -69,3 +69,12 @@ scripts/__pycache__/
 # NAS UI browser test output
 src/nas-web/test-results/
 src/nas-web/playwright-report/
+
+# NAS private state and credentials (never commit)
+*.sqlite
+*.sqlite3
+*.db
+admin.json
+console.json
+*.pem
+*.key

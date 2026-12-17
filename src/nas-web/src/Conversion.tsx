@@ -6,25 +6,42 @@ import './conversion.css'
 // Phase 5C Conversion Workshop.
 //
 // Backend contract (all under /api/v1):
-//   GET  /conversion/summary
+//   GET  /conversion/summary (routes carry providers[]; compressatorium
+//        carries state/capabilityDetails/mappingStatuses; settings carry
+//        humanReadableNames + isoArchiveEnabled/isoArchiveItems)
 //   GET  /conversion/sources?search=&format=
-//   POST /conversion/plan {packageIds, route} -> plan (dry run)
-//   POST /conversion/jobs {packageIds, route, verify} -> 202 job
+//        (&filter=god-without-original for the GOD-without-original view)
+//   POST /conversion/plan {packageIds, outputIds, route, provider} -> plan
+//   POST /conversion/jobs {packageIds, outputIds, route, provider, verify}
 //   GET  /conversion/jobs -> {jobs}; GET /conversion/jobs/{id}
-//   GET  /conversion/jobs/{id}/items -> {items}
+//   GET  /conversion/jobs/{id}/items -> {items} (stage/percent/provider)
 //   POST /conversion/jobs/{id}/pause|resume|cancel|retry-failed {} -> job
-//   GET  /conversion/outputs -> {outputs}
+//   GET  /conversion/outputs?search=&format=&state= -> {outputs}
+//   POST /conversion/outputs/{id}/verify {} -> output
+//   POST /conversion/outputs/{id}/delete {confirm:true} (generated only;
+//        the backend refuses originals)
+//   GET  /conversion/iso-candidates; POST .../discover {}
+//   POST /conversion/iso-candidates/plan {candidateIds} -> preview
+//   POST /conversion/iso-candidates/confirm {candidateIds, confirm:true}
 //   GET  /conversion/titles/{titleId} -> {sources, previousResults}
 //   GET  /conversion/imports -> {imports}
 //   POST /conversion/import {name} -> output
 //   POST /conversion/settings {..., compressatoriumToken (write-only,
 //        empty = unchanged), compressatoriumPathMappings}
-//   POST /conversion/compressatorium/test {} -> {ok, version, capabilities, error}
+//   POST /conversion/compressatorium/test {} -> {ok, version, capabilities,
+//        capabilityDetails, mappingStatuses, state, error}
 //
 // Conversions read the library and write only to the workspace/output
 // areas. Nothing here writes to a console, and existing outputs are never
 // overwritten: a plan conflict blocks confirmation.
 
+export type ConversionProviderOption = {
+  provider: string // native | compressatorium
+  available: boolean
+  state: string // connected | configured | available | unsupported
+  reasonKind: string
+  reason: string
+}
 export type ConversionRoute = {
   id: string
   label: string
@@ -32,24 +49,46 @@ export type ConversionRoute = {
   targetFormat: string
   available: boolean
   reason: string
+  reasonKind?: string
+  providers?: ConversionProviderOption[]
 }
 export type ConversionSettings = {
   concurrency: number
   cpuLimit: number
   memoryLimitMB: number
   autoVerify: boolean
+  humanReadableNames?: boolean
+  isoArchiveEnabled?: boolean
+  isoArchiveItems?: string[]
+}
+export type CapabilityDetail = {
+  route: string
+  tool: string
+  mode: string
+  available: boolean
+  reasonKind: string
+  reason: string
+}
+export type MappingStatus = {
+  local: string
+  remote: string
+  ok: boolean
+  reasonKind: string
+  reason: string
 }
 export type Compressatorium = {
   configured: boolean
   enabled: boolean
   hasToken: boolean
   baseUrl: string
+  version?: string
+  state?: string // connected | configured | available | unsupported
   capabilities: string[]
+  capabilityDetails?: CapabilityDetail[]
   lastTestOk: boolean
   lastTestError: string
-  // Not in the agreed summary contract yet; read defensively so the path
-  // mapping editor can prefill if the backend starts returning it.
   pathMappings?: { local: string; remote: string }[]
+  mappingStatuses?: MappingStatus[]
 }
 export type ConversionSummary = {
   workspaceAvailable: boolean
@@ -84,6 +123,10 @@ export type ConversionSource = {
 }
 export type ConversionPlanItem = {
   packageId: number
+  outputId?: number
+  provider?: string
+  sourceFormat?: string
+  gameName?: string
   name: string
   titleId: string
   mediaId: string
@@ -99,6 +142,7 @@ export type ConversionPlan = {
   totalEstimatedBytes: number
   destination: string
   warnings: string[]
+  provider?: string
 }
 export type ConversionJob = {
   id: number | string
@@ -125,11 +169,18 @@ export type ConversionJob = {
 type ConversionJobItem = {
   id: number | string
   packageId: number
+  sourceOutputId?: number
+  provider?: string
   name: string
   titleId: string
+  mediaId?: string
   disc: number
+  discs?: number
+  edition?: string
   route: string
   status: string
+  stage?: string
+  percent?: number
   bytesDone: number
   bytesTotal: number
   speedBps: number
@@ -138,21 +189,63 @@ type ConversionJobItem = {
   sha256: string
   errorKind: string
   errorMessage: string
+  notes?: string
   attempts: number
 }
 export type ConversionOutput = {
   id: number | string
   name: string
+  gameName?: string
   titleId: string
   mediaId: string
   disc: number
   discs: number
+  edition?: string
+  region?: string
   format: string
   route: string
   size: number
   sha256: string
   createdMs: number
   sourceName: string
+  sourcePackageId?: number
+  parentOutputId?: number
+  sourceFormat?: string
+  state?: string // present | missing | modified
+  verified?: boolean
+  verifiedMs?: number
+  routes?: string[]
+}
+export type IsoCandidate = {
+  id: number
+  titleId: string
+  mediaId: string
+  edition: string
+  region: string
+  disc: number
+  discs: number
+  provider: string
+  name: string
+  size: number
+  sha256: string
+  trustedHash: boolean
+  matchStatus: string
+  discoveredMs: number
+}
+type IsoPlan = {
+  items: {
+    candidateId: number
+    name: string
+    titleId: string
+    mediaId: string
+    disc: number
+    size: number
+    matchStatus: string
+    outputName: string
+    conflict: string
+  }[]
+  totalBytes: number
+  warnings: string[]
 }
 type ConversionImport = {
   name: string
@@ -181,6 +274,43 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : 'Request fai
 const discLabel = (disc: number, discs: number) =>
   disc ? 'Disc ' + disc + (discs ? ' of ' + discs : '') : 'Disc unknown'
 const shaShort = (sha: string) => (sha ? sha.slice(0, 12) + '…' : 'No hash recorded')
+export const providerLabel = (provider: string) =>
+  provider === 'compressatorium'
+    ? 'Compressatorium'
+    : provider === 'native'
+      ? 'Native (this server)'
+      : provider || 'Native (this server)'
+const stateLabels: Record<string, string> = {
+  connected: 'Connected',
+  configured: 'Configured',
+  available: 'Available',
+  unsupported: 'Unsupported',
+  present: 'Present',
+  missing: 'Missing',
+  modified: 'Modified',
+}
+export const stateLabel = (state?: string) =>
+  stateLabels[(state || '').toLowerCase()] ||
+  (state ? state.charAt(0).toUpperCase() + state.slice(1).replace(/[_-]+/g, ' ') : 'Unknown')
+export const conversionStages = [
+  'preparing',
+  'validating',
+  'converting',
+  'verifying',
+  'publishing',
+  'completed',
+]
+export const stageLabel = (stage?: string) =>
+  stage ? stage.charAt(0).toUpperCase() + stage.slice(1).replace(/[_-]+/g, ' ') : ''
+const matchLabels: Record<string, string> = {
+  matched: 'Matches a library edition',
+  title_match: 'Title matches, edition differs',
+  unmatched: 'No library match',
+  unknown_identity: 'Identity unknown',
+  already_have_original: 'Original already in outputs',
+  downloaded: 'Downloaded',
+}
+const matchLabel = (status: string) => matchLabels[status] || stateLabel(status)
 
 // Format taxonomy shared by sources, outputs and imports. The backend may
 // report either the taxonomy key or the plain container name.
@@ -196,6 +326,10 @@ const formatLabels: Record<string, string> = {
   god: 'GOD package',
   'god-package': 'GOD package',
   zar: 'ZAR',
+  'iso-reconstructed': 'Reconstructed ISO',
+  'xiso-trimmed': 'Trimmed XISO',
+  'xex-extracted': 'Extracted XEX',
+  'iso-original': 'Original ISO',
   'original-iso': 'Original ISO',
   original: 'Original ISO',
   iso: 'Original ISO',
@@ -263,6 +397,8 @@ function ReconstructedIsoDisclaimer() {
 // ---------------------------------------------------------------------------
 export function ConversionPlanDialog({
   packageIds,
+  outputIds = [],
+  provider = '',
   route,
   routeLabel,
   targetFormat,
@@ -271,6 +407,8 @@ export function ConversionPlanDialog({
   onStarted,
 }: {
   packageIds: number[]
+  outputIds?: number[]
+  provider?: string
   route: string
   routeLabel?: string
   targetFormat?: string
@@ -283,12 +421,24 @@ export function ConversionPlanDialog({
   const [busy, setBusy] = useState(false)
   const [verify, setVerify] = useState(autoVerify)
   const idsKey = packageIds.join(',')
+  const outputIdsKey = outputIds.join(',')
+  // Only send provider/outputIds when they carry a choice, so a plain
+  // native package conversion keeps its original request shape.
+  const selection = (extra: Record<string, unknown> = {}) => ({
+    packageIds,
+    ...(outputIds.length ? { outputIds } : {}),
+    route,
+    ...(provider ? { provider } : {}),
+    ...extra,
+  })
 
   useEffect(() => {
     let live = true
     api<ConversionPlan>('/conversion/plan', {
       packageIds: idsKey ? idsKey.split(',').map(Number) : [],
+      ...(outputIdsKey ? { outputIds: outputIdsKey.split(',').map(Number) } : {}),
       route,
+      ...(provider ? { provider } : {}),
     })
       .then((next) => {
         if (live) setPlan(next)
@@ -299,7 +449,7 @@ export function ConversionPlanDialog({
     return () => {
       live = false
     }
-  }, [idsKey, route])
+  }, [idsKey, outputIdsKey, route, provider])
 
   const conflicts = (plan?.items || []).filter((item) => item.conflict)
   const blocked = !plan || !plan.items.length || conflicts.length > 0
@@ -310,7 +460,7 @@ export function ConversionPlanDialog({
     if (blocked) return
     setBusy(true)
     setNote('')
-    api('/conversion/jobs', { packageIds, route, verify })
+    api('/conversion/jobs', selection({ verify }))
       .then(() => {
         onStarted()
         onClose()
@@ -327,9 +477,12 @@ export function ConversionPlanDialog({
       ) : plan ? (
         <>
           <p>
-            Convert {fmt(plan.items.length)} package{plan.items.length === 1 ? '' : 's'} (
-            {bytes(plan.totalEstimatedBytes)} estimated) into the output area on this server.
-            Source packages are read-only and existing outputs are never overwritten.
+            Convert {fmt(plan.items.length)} source{plan.items.length === 1 ? '' : 's'} (
+            {bytes(plan.totalEstimatedBytes)} estimated) into the output area on this server
+            {provider || plan.provider
+              ? ' using ' + providerLabel(provider || plan.provider || '')
+              : ''}
+            . Sources are read-only and existing outputs are never overwritten.
           </p>
           <p>
             Destination: <code>{plan.destination}</code>
@@ -338,12 +491,15 @@ export function ConversionPlanDialog({
             <div className="cv-plan-list">
               <ul>
                 {plan.items.map((item) => (
-                  <li key={item.packageId}>
-                    <b>{item.name}</b> ({item.titleId}
+                  <li key={(item.outputId ? 'output-' + item.outputId : 'package-' + item.packageId)}>
+                    <b>{item.gameName || item.name}</b> ({item.titleId}
                     {item.mediaId ? ' · media ' + item.mediaId : ''} ·{' '}
-                    {discLabel(item.disc, item.discs)})
+                    {discLabel(item.disc, item.discs)}
+                    {item.outputId ? ' · from previous output' : ''}
+                    {item.sourceFormat ? ' · ' + formatLabel(item.sourceFormat) : ''})
                     <small>
                       {item.outputName} · {bytes(item.estimatedBytes)} estimated
+                      {item.provider ? ' · via ' + providerLabel(item.provider) : ''}
                     </small>
                     {item.conflict && (
                       <small className="cv-item-error">Conflict: {item.conflict}</small>
@@ -387,6 +543,25 @@ export function ConversionPlanDialog({
         </button>
       </div>
     </div>
+  )
+}
+
+function StageSteps({ stage }: { stage?: string }) {
+  if (!stage) return null
+  const current = conversionStages.indexOf(stage.toLowerCase())
+  if (current < 0) return null
+  return (
+    <ol className="cv-stages" aria-label={'Conversion stage: ' + stageLabel(stage)}>
+      {conversionStages.map((step, i) => (
+        <li
+          key={step}
+          className={i < current ? 'cv-stage-done' : i === current ? 'cv-stage-current' : ''}
+          aria-current={i === current ? 'step' : undefined}
+        >
+          {stageLabel(step)}
+        </li>
+      ))}
+    </ol>
   )
 }
 
@@ -575,8 +750,16 @@ export function ConversionJobs({
           {currentName && (
             <p aria-live="polite">
               Now converting: <b>{currentName}</b>
+              {runningItem?.stage ? ' · Stage: ' + stageLabel(runningItem.stage) : ''}
+              {runningItem?.provider ? ' · via ' + providerLabel(runningItem.provider) : ''}
             </p>
           )}
+          <StageSteps
+            stage={
+              runningItem?.stage ||
+              (current.status === 'completed' ? 'completed' : items.find((i) => i.stage)?.stage)
+            }
+          />
           {current.error && <p role="status">Job error: {friendlyError('', current.error)}</p>}
           <div className="cv-actions">
             {active && (
@@ -607,22 +790,35 @@ export function ConversionJobs({
           {!!items.length && (
             <ul className="cv-items" aria-label="Job items">
               {items.map((item) => {
-                const itemPercent = item.bytesTotal
-                  ? Math.min(100, Math.round((item.bytesDone / item.bytesTotal) * 100))
-                  : ['success', 'completed', 'complete', 'verified'].includes(
-                        (item.status || '').toLowerCase(),
-                      )
-                    ? 100
-                    : -1
+                const itemDone = ['success', 'completed', 'complete', 'verified'].includes(
+                  (item.status || '').toLowerCase(),
+                )
+                const rawPercent =
+                  typeof item.percent === 'number'
+                    ? item.percent
+                    : item.bytesTotal
+                      ? Math.round((item.bytesDone / item.bytesTotal) * 100)
+                      : itemDone
+                        ? 100
+                        : -1
+                // Stage-weighted backend percent already avoids a stuck
+                // 100%; clamp defensively so only completed items show it.
+                const itemPercent =
+                  rawPercent < 0 ? -1 : Math.min(itemDone ? 100 : 99, Math.max(0, rawPercent))
                 const failure = friendlyError(item.errorKind, item.errorMessage)
                 return (
                   <li key={String(item.id)}>
                     <div className="cv-item-head">
                       <b>{item.name}</b>
-                      <span>{item.status}</span>
+                      <span>
+                        {item.status}
+                        {item.stage ? ' · ' + stageLabel(item.stage) : ''}
+                      </span>
                     </div>
                     <small>
-                      {item.titleId} · {discLabel(item.disc, 0)} · {item.route}
+                      {item.titleId} · {discLabel(item.disc, item.discs || 0)} · {item.route}
+                      {item.provider ? ' · via ' + providerLabel(item.provider) : ''}
+                      {item.sourceOutputId ? ' · from previous output' : ''}
                       {item.bytesTotal
                         ? ' · ' + bytes(item.bytesDone) + ' of ' + bytes(item.bytesTotal)
                         : ' · ' + bytes(item.bytesDone || 0) + ' processed (size unknown)'}
@@ -697,44 +893,566 @@ export function ConversionJobs({
 // Outputs inventory: every converted/imported file with format taxonomy
 // label, hash and provenance.
 // ---------------------------------------------------------------------------
-export function ConversionOutputs({ outputs }: { outputs: ConversionOutput[] }) {
-  if (!outputs.length) return <p role="status">No conversion outputs yet.</p>
+export function ConversionOutputs({
+  outputs,
+  selectedIds,
+  onToggle,
+  onConvertAgain,
+  onChanged,
+}: {
+  outputs: ConversionOutput[]
+  selectedIds?: number[]
+  onToggle?: (output: ConversionOutput) => void
+  onConvertAgain?: (output: ConversionOutput) => void
+  onChanged?: () => void
+}) {
+  const [note, setNote] = useState('')
+  const [busyId, setBusyId] = useState('')
+  const [confirmRemove, setConfirmRemove] = useState<ConversionOutput>()
+  const interactive = !!onChanged
+  if (!outputs.length) return <p role="status">No conversion outputs match.</p>
+
+  const act = async (output: ConversionOutput, fn: () => Promise<string>) => {
+    setBusyId(String(output.id))
+    setNote('')
+    try {
+      setNote(await fn())
+      onChanged?.()
+    } catch (e) {
+      setNote(errorText(e))
+    } finally {
+      setBusyId('')
+    }
+  }
+  const verify = (output: ConversionOutput) =>
+    act(output, async () => {
+      const next = await api<ConversionOutput>(
+        '/conversion/outputs/' + encodeURIComponent(String(output.id)) + '/verify',
+        {},
+      )
+      return (
+        'Re-verified ' +
+        output.name +
+        ': ' +
+        stateLabel(next.state || output.state) +
+        (next.verified ? ', hash and structure verified.' : ', not verified.')
+      )
+    })
+  const remove = (output: ConversionOutput) =>
+    act(output, async () => {
+      // Generated outputs only; the backend refuses originals.
+      await api('/conversion/outputs/' + encodeURIComponent(String(output.id)) + '/delete', {
+        confirm: true,
+      })
+      setConfirmRemove(undefined)
+      return 'Removed generated output ' + output.name + '.'
+    })
+  const isOriginal = (output: ConversionOutput) =>
+    ['iso-original', 'original-iso', 'original'].includes((output.format || '').toLowerCase())
+
   return (
-    <div className="cv-scroll">
-      <table className="cv-table">
-        <thead>
-          <tr>
-            {['Output', 'Format', 'Disc', 'Size', 'SHA-256', 'Source', 'Created'].map((v) => (
-              <th key={v}>{v}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {outputs.map((output) => (
-            <tr key={String(output.id)}>
-              <td>
-                <b>{output.name}</b>
-                <small>
-                  {output.titleId}
-                  {output.mediaId ? ' · media ' + output.mediaId : ''}
-                  {output.route ? ' · via ' + output.route : ''}
-                </small>
-              </td>
-              <td>
-                <span className="cv-badge">{formatLabel(output.format)}</span>
-              </td>
-              <td>{discLabel(output.disc, output.discs)}</td>
-              <td>{bytes(output.size)}</td>
-              <td>
-                <code title={output.sha256 || undefined}>{shaShort(output.sha256)}</code>
-              </td>
-              <td>{output.sourceName || 'Unknown'}</td>
-              <td>{whenMs(output.createdMs)}</td>
+    <>
+      <div className="cv-scroll">
+        <table className="cv-table">
+          <thead>
+            <tr>
+              {interactive && <th>Use as source</th>}
+              {['Output', 'Format', 'State', 'Disc', 'Size', 'SHA-256', 'Source', 'Created'].map(
+                (v) => (
+                  <th key={v}>{v}</th>
+                ),
+              )}
+              {interactive && <th>Actions</th>}
             </tr>
+          </thead>
+          <tbody>
+            {outputs.map((output) => {
+              const state = (output.state || 'present').toLowerCase()
+              const canSource =
+                state === 'present' && (!output.routes || output.routes.length > 0)
+              return (
+                <tr key={String(output.id)}>
+                  {interactive && (
+                    <td>
+                      <input
+                        type="checkbox"
+                        aria-label={'Select output ' + output.name + ' as conversion source'}
+                        checked={!!selectedIds?.includes(Number(output.id))}
+                        disabled={!canSource}
+                        title={
+                          canSource
+                            ? undefined
+                            : state !== 'present'
+                              ? 'Only present outputs can be conversion sources'
+                              : 'No conversion routes from this format'
+                        }
+                        onChange={() => onToggle?.(output)}
+                      />
+                    </td>
+                  )}
+                  <td>
+                    <b>{output.name}</b>
+                    <small>
+                      {output.gameName ? output.gameName + ' · ' : ''}
+                      {output.titleId}
+                      {output.mediaId ? ' · media ' + output.mediaId : ''}
+                      {output.edition ? ' · ' + output.edition : ''}
+                      {output.region ? ' · ' + output.region : ''}
+                      {output.route ? ' · via ' + output.route : ''}
+                    </small>
+                  </td>
+                  <td>
+                    <span className="cv-badge">{formatLabel(output.format)}</span>
+                  </td>
+                  <td>
+                    <span className={'cv-badge cv-state-' + state}>{stateLabel(state)}</span>
+                    <small>
+                      {output.verified
+                        ? 'Verified' + (output.verifiedMs ? ' ' + whenMs(output.verifiedMs) : '')
+                        : 'Not verified'}
+                    </small>
+                  </td>
+                  <td>{discLabel(output.disc, output.discs)}</td>
+                  <td>{bytes(output.size)}</td>
+                  <td>
+                    <code title={output.sha256 || undefined}>{shaShort(output.sha256)}</code>
+                  </td>
+                  <td>
+                    {output.sourceName || 'Unknown'}
+                    {output.sourceFormat ? (
+                      <small>from {formatLabel(output.sourceFormat)}</small>
+                    ) : null}
+                  </td>
+                  <td>{whenMs(output.createdMs)}</td>
+                  {interactive && (
+                    <td>
+                      <div className="cv-row-actions">
+                        <button
+                          type="button"
+                          disabled={busyId === String(output.id)}
+                          aria-label={'Re-verify ' + output.name}
+                          onClick={() => void verify(output)}
+                        >
+                          Re-verify
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canSource}
+                          aria-label={'Convert ' + output.name + ' again'}
+                          onClick={() => onConvertAgain?.(output)}
+                        >
+                          Convert again
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === String(output.id) || isOriginal(output)}
+                          title={
+                            isOriginal(output)
+                              ? 'Original ISOs cannot be removed here'
+                              : undefined
+                          }
+                          aria-label={'Remove ' + output.name}
+                          onClick={() => setConfirmRemove(output)}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </td>
+                  )}
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+      {confirmRemove && (
+        <div className="cv-confirm" role="alertdialog" aria-label="Confirm output removal">
+          <h4>Remove generated output?</h4>
+          <p>
+            Remove <b>{confirmRemove.name}</b> ({bytes(confirmRemove.size)}) from the output area?
+            Only generated outputs can be removed; original ISOs and library sources are never
+            touched. This cannot be undone.
+          </p>
+          <div className="cv-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={busyId === String(confirmRemove.id)}
+              onClick={() => void remove(confirmRemove)}
+            >
+              Confirm removal
+            </button>
+            <button type="button" onClick={() => setConfirmRemove(undefined)}>
+              Keep output
+            </button>
+          </div>
+        </div>
+      )}
+      {note && <p role="status">{note}</p>}
+    </>
+  )
+}
+
+const outputFormatFilters: [string, string][] = [
+  ['', 'All formats'],
+  ['god', 'GOD package'],
+  ['iso-original', 'Original ISO'],
+  ['iso-reconstructed', 'Reconstructed ISO'],
+  ['xiso-trimmed', 'Trimmed XISO'],
+  ['xex-extracted', 'Extracted XEX'],
+  ['zar', 'ZAR'],
+]
+
+// Outputs inventory with server-side search/filter (search, format, state).
+function ConversionOutputsPanel({
+  refreshKey,
+  selectedIds,
+  onToggle,
+  onConvertAgain,
+  onConvertSelected,
+  convertDisabled,
+  onChanged,
+}: {
+  refreshKey: number
+  selectedIds: number[]
+  onToggle: (output: ConversionOutput) => void
+  onConvertAgain: (output: ConversionOutput) => void
+  onConvertSelected: () => void
+  convertDisabled: boolean
+  onChanged: () => void
+}) {
+  const [outputs, setOutputs] = useState<ConversionOutput[]>([])
+  const [loaded, setLoaded] = useState(false)
+  const [error, setError] = useState('')
+  const [search, setSearch] = useState('')
+  const [format, setFormat] = useState('')
+  const [state, setState] = useState('')
+
+  useEffect(() => {
+    let live = true
+    const timer = setTimeout(() => {
+      const params = new URLSearchParams()
+      if (search) params.set('search', search)
+      if (format) params.set('format', format)
+      if (state) params.set('state', state)
+      api<{ outputs: ConversionOutput[] }>('/conversion/outputs?' + params)
+        .then((res) => {
+          if (!live) return
+          setOutputs(res.outputs || [])
+          setError('')
+          setLoaded(true)
+        })
+        .catch((e) => {
+          if (!live) return
+          setError(errorText(e))
+          setLoaded(true)
+        })
+    }, 250)
+    return () => {
+      live = false
+      clearTimeout(timer)
+    }
+  }, [search, format, state, refreshKey])
+
+  return (
+    <section className="panel cv-panel" aria-label="Conversion outputs">
+      <h2>Outputs</h2>
+      <div className="cv-bar">
+        <input
+          type="search"
+          aria-label="Search outputs"
+          placeholder="Search game, file, Title ID, Media ID or edition"
+          maxLength={128}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <select
+          aria-label="Output format filter"
+          value={format}
+          onChange={(e) => setFormat(e.target.value)}
+        >
+          {outputFormatFilters.map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
           ))}
-        </tbody>
-      </table>
-    </div>
+        </select>
+        <select
+          aria-label="Output state filter"
+          value={state}
+          onChange={(e) => setState(e.target.value)}
+        >
+          <option value="">All states</option>
+          <option value="present">Present</option>
+          <option value="missing">Missing</option>
+          <option value="modified">Modified</option>
+        </select>
+        <button
+          type="button"
+          className="primary"
+          disabled={convertDisabled || !selectedIds.length}
+          onClick={onConvertSelected}
+        >
+          Convert selected outputs{selectedIds.length ? ' (' + selectedIds.length + ')' : ''}
+        </button>
+      </div>
+      {error ? (
+        <p role="alert">Outputs are unavailable. {error}</p>
+      ) : !loaded ? (
+        <p role="status">Loading outputs…</p>
+      ) : (
+        <ConversionOutputs
+          outputs={outputs}
+          selectedIds={selectedIds}
+          onToggle={onToggle}
+          onConvertAgain={onConvertAgain}
+          onChanged={onChanged}
+        />
+      )}
+    </section>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Original ISO acquisition: candidates from the operator-allowlisted archive
+// items. Discover -> select -> plan preview -> explicit confirm. Owning a
+// game is not authorization to download it; only obtain items you are
+// authorized to obtain.
+// ---------------------------------------------------------------------------
+function IsoAcquisition({
+  enabled,
+  onStarted,
+}: {
+  enabled: boolean
+  onStarted: () => void
+}) {
+  const [candidates, setCandidates] = useState<IsoCandidate[]>([])
+  const [loaded, setLoaded] = useState(false)
+  const [selected, setSelected] = useState<number[]>([])
+  const [plan, setPlan] = useState<IsoPlan>()
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [godOnly, setGodOnly] = useState(false)
+  const [godSources, setGodSources] = useState<ConversionSource[]>([])
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api<{ candidates: IsoCandidate[] }>('/conversion/iso-candidates')
+      setCandidates(res.candidates || [])
+    } catch {
+      setCandidates([])
+    } finally {
+      setLoaded(true)
+    }
+  }, [])
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const act = async (fn: () => Promise<string>) => {
+    setBusy(true)
+    setNote('')
+    try {
+      const result = await fn()
+      if (result) setNote(result)
+    } catch (e) {
+      setNote(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const discover = () =>
+    act(async () => {
+      const res = await api<{ candidates: IsoCandidate[] }>(
+        '/conversion/iso-candidates/discover',
+        {},
+      )
+      setCandidates(res.candidates || [])
+      setLoaded(true)
+      setPlan(undefined)
+      return 'Discovery finished: ' + fmt((res.candidates || []).length) + ' candidate(s).'
+    })
+  const preview = () =>
+    act(async () => {
+      setPlan(
+        await api<IsoPlan>('/conversion/iso-candidates/plan', { candidateIds: selected }),
+      )
+      return ''
+    })
+  const confirm = () =>
+    act(async () => {
+      await api('/conversion/iso-candidates/confirm', {
+        candidateIds: selected,
+        confirm: true,
+      })
+      setPlan(undefined)
+      setSelected([])
+      onStarted()
+      await load()
+      return 'Original ISO download started. Track it in Jobs or the conversion jobs panel.'
+    })
+  const toggleGodOnly = (next: boolean) => {
+    setGodOnly(next)
+    if (!next) return
+    api<{ sources: ConversionSource[] }>('/conversion/sources?filter=god-without-original')
+      .then((res) => setGodSources(res.sources || []))
+      .catch((e) => setNote(errorText(e)))
+  }
+  const godTitleIds = new Set(godSources.map((source) => source.titleId))
+  const visible = godOnly
+    ? candidates.filter((candidate) => godTitleIds.has(candidate.titleId))
+    : candidates
+  const conflicts = (plan?.items || []).filter((item) => item.conflict)
+
+  return (
+    <section className="panel cv-panel" aria-label="Original ISO acquisition">
+      <h2>Original ISO acquisition</h2>
+      <p>
+        Find original disc images for games you only have as GOD packages, from the archive items
+        allowlisted in Conversion settings. Owning a game is not authorization to download it;
+        only obtain items you are authorized to obtain. Downloads land in the output area and are
+        verified before publishing.
+      </p>
+      {!enabled && (
+        <p role="status">
+          Original ISO acquisition is disabled. Enable it and allowlist archive items in Conversion
+          settings below.
+        </p>
+      )}
+      <div className="cv-bar">
+        <button type="button" disabled={busy || !enabled} onClick={() => void discover()}>
+          Discover candidates
+        </button>
+        <button type="button" disabled={busy} onClick={() => void load()}>
+          Refresh candidates
+        </button>
+        <label className="cv-check">
+          <input
+            type="checkbox"
+            checked={godOnly}
+            onChange={(e) => toggleGodOnly(e.target.checked)}
+          />
+          Only GOD games without an original ISO
+        </label>
+      </div>
+      {godOnly && (
+        <p role="status">
+          {fmt(godSources.length)} GOD source{godSources.length === 1 ? '' : 's'} without an
+          original ISO; showing candidates for those titles.
+        </p>
+      )}
+      {!loaded ? (
+        <p role="status">Loading ISO candidates…</p>
+      ) : !visible.length ? (
+        <p role="status">
+          No ISO candidates{godOnly ? ' for GOD games without an original' : ''} yet.
+          {enabled ? ' Run discovery to look in the allowlisted archive items.' : ''}
+        </p>
+      ) : (
+        <ul className="cv-import-list">
+          {visible.map((candidate) => {
+            const blocked = ['already_have_original', 'downloaded'].includes(candidate.matchStatus)
+            return (
+              <li key={candidate.id}>
+                <label className="cv-check">
+                  <input
+                    type="checkbox"
+                    aria-label={'Select ISO candidate ' + candidate.name}
+                    checked={selected.includes(candidate.id)}
+                    disabled={blocked}
+                    onChange={() => {
+                      setPlan(undefined)
+                      setSelected((ids) =>
+                        ids.includes(candidate.id)
+                          ? ids.filter((id) => id !== candidate.id)
+                          : [...ids, candidate.id],
+                      )
+                    }}
+                  />
+                  <span>
+                    <b>{candidate.name}</b> · {bytes(candidate.size)} · {candidate.titleId}
+                    {candidate.mediaId ? ' · media ' + candidate.mediaId : ''} ·{' '}
+                    {discLabel(candidate.disc, candidate.discs)}
+                    {candidate.edition ? ' · ' + candidate.edition : ''}
+                    {candidate.region ? ' · ' + candidate.region : ''} · via{' '}
+                    {candidate.provider || 'archive'}
+                    <small>
+                      {' '}
+                      {matchLabel(candidate.matchStatus)}
+                      {candidate.trustedHash ? ' · trusted hash' : ' · hash not trusted'}
+                      {candidate.sha256 ? ' · SHA-256 ' + shaShort(candidate.sha256) : ''}
+                    </small>
+                  </span>
+                </label>
+                <span className="cv-badge">{matchLabel(candidate.matchStatus)}</span>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      <div className="cv-actions">
+        <button
+          type="button"
+          disabled={busy || !selected.length}
+          onClick={() => void preview()}
+        >
+          Preview download plan{selected.length ? ' (' + selected.length + ')' : ''}
+        </button>
+      </div>
+      {plan && (
+        <div className="cv-confirm cv-plan" role="alertdialog" aria-label="Confirm ISO download">
+          <h4>Confirm original ISO download</h4>
+          <p>
+            Download {fmt(plan.items.length)} original ISO{plan.items.length === 1 ? '' : 's'} (
+            {bytes(plan.totalBytes)}) into the output area. Existing outputs are never overwritten.
+          </p>
+          <div className="cv-plan-list">
+            <ul>
+              {plan.items.map((item) => (
+                <li key={item.candidateId}>
+                  <b>{item.name}</b> ({item.titleId}
+                  {item.mediaId ? ' · media ' + item.mediaId : ''} ·{' '}
+                  {discLabel(item.disc, 0)} · {matchLabel(item.matchStatus)})
+                  <small>
+                    {item.outputName} · {bytes(item.size)}
+                  </small>
+                  {item.conflict && (
+                    <small className="cv-item-error">Conflict: {item.conflict}</small>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+          {!!plan.warnings?.length && (
+            <ul className="cv-warnings">
+              {plan.warnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          )}
+          {conflicts.length > 0 && (
+            <p role="alert">
+              {fmt(conflicts.length)} conflict{conflicts.length === 1 ? '' : 's'} must be resolved
+              first; nothing will be overwritten.
+            </p>
+          )}
+          <div className="cv-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={busy || !plan.items.length || conflicts.length > 0}
+              onClick={() => void confirm()}
+            >
+              Confirm download
+            </button>
+            <button type="button" disabled={busy} onClick={() => setPlan(undefined)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {note && <p role="status">{note}</p>}
+    </section>
   )
 }
 
@@ -858,6 +1576,15 @@ function ConversionSettingsPanel({
   const [cpuLimit, setCpuLimit] = useState(summary.settings.cpuLimit)
   const [memoryLimitMB, setMemoryLimitMB] = useState(summary.settings.memoryLimitMB)
   const [autoVerify, setAutoVerify] = useState(summary.settings.autoVerify)
+  const [humanReadableNames, setHumanReadableNames] = useState(
+    summary.settings.humanReadableNames ?? false,
+  )
+  const [isoArchiveEnabled, setIsoArchiveEnabled] = useState(
+    summary.settings.isoArchiveEnabled ?? false,
+  )
+  const [isoArchiveItems, setIsoArchiveItems] = useState(
+    (summary.settings.isoArchiveItems || []).join('\n'),
+  )
   const [enabled, setEnabled] = useState(summary.compressatorium.enabled)
   const [baseUrl, setBaseUrl] = useState(summary.compressatorium.baseUrl || '')
   const [token, setToken] = useState('')
@@ -872,6 +1599,13 @@ function ConversionSettingsPanel({
   const [capabilities, setCapabilities] = useState<string[]>(
     summary.compressatorium.capabilities || [],
   )
+  const [capabilityDetails, setCapabilityDetails] = useState<CapabilityDetail[]>(
+    summary.compressatorium.capabilityDetails || [],
+  )
+  const [mappingStatuses, setMappingStatuses] = useState<MappingStatus[]>(
+    summary.compressatorium.mappingStatuses || [],
+  )
+  const [compressState, setCompressState] = useState(summary.compressatorium.state || '')
   const [testNote, setTestNote] = useState(
     summary.compressatorium.lastTestError
       ? 'Last connection test failed: ' + summary.compressatorium.lastTestError
@@ -901,6 +1635,12 @@ function ConversionSettingsPanel({
         cpuLimit,
         memoryLimitMB,
         autoVerify,
+        humanReadableNames,
+        isoArchiveEnabled,
+        isoArchiveItems: isoArchiveItems
+          .split(/[\n,]/)
+          .map((item) => item.trim())
+          .filter(Boolean),
         compressatoriumEnabled: enabled,
         compressatoriumBaseUrl: baseUrl,
         // Write-only: empty means unchanged.
@@ -917,7 +1657,11 @@ function ConversionSettingsPanel({
       if (res.compressatorium) {
         setHasToken(res.compressatorium.hasToken)
         setCapabilities(res.compressatorium.capabilities || [])
+        setCapabilityDetails(res.compressatorium.capabilityDetails || [])
+        setMappingStatuses(res.compressatorium.mappingStatuses || [])
+        setCompressState(res.compressatorium.state || '')
       }
+      // Refresh summary/routes so provider options reflect the new settings.
       onSaved()
       return 'Conversion settings saved.'
     })
@@ -928,9 +1672,17 @@ function ConversionSettingsPanel({
         ok: boolean
         version: string
         capabilities: string[]
+        capabilityDetails?: CapabilityDetail[]
+        mappingStatuses?: MappingStatus[]
+        state?: string
         error: string
       }>('/conversion/compressatorium/test', {})
       if (res.capabilities?.length) setCapabilities(res.capabilities)
+      if (res.capabilityDetails) setCapabilityDetails(res.capabilityDetails)
+      if (res.mappingStatuses) setMappingStatuses(res.mappingStatuses)
+      if (res.state) setCompressState(res.state)
+      // Refresh routes/provider availability after a connection test.
+      onSaved()
       const result = res.ok
         ? 'Compressatorium connection OK' + (res.version ? ' · version ' + res.version : '') + '.'
         : 'Compressatorium connection failed' + (res.error ? ': ' + res.error : '.')
@@ -986,7 +1738,38 @@ function ConversionSettingsPanel({
           />
           Verify outputs automatically after conversion
         </label>
+        <label className="cv-check">
+          <input
+            type="checkbox"
+            checked={humanReadableNames}
+            onChange={(e) => setHumanReadableNames(e.target.checked)}
+          />
+          Human-readable output filenames (game name instead of Title ID folders)
+        </label>
       </div>
+
+      <h3>Original ISO acquisition</h3>
+      <label className="cv-check">
+        <input
+          type="checkbox"
+          checked={isoArchiveEnabled}
+          onChange={(e) => setIsoArchiveEnabled(e.target.checked)}
+        />
+        Enable original ISO acquisition from allowlisted archive items
+      </label>
+      <label>
+        Allowlisted archive items (one item identifier per line)
+        <textarea
+          rows={3}
+          placeholder="archive-item-identifier"
+          value={isoArchiveItems}
+          onChange={(e) => setIsoArchiveItems(e.target.value)}
+        />
+      </label>
+      <p className="cv-meta">
+        Only these archive items are ever searched for original ISO candidates. Leave empty to
+        disable discovery.
+      </p>
 
       <h3>Compressatorium (external, optional)</h3>
       <p>
@@ -1073,10 +1856,47 @@ function ConversionSettingsPanel({
         </button>
       </div>
       {testNote && <p role="status">{testNote}</p>}
+      {compressState && (
+        <p>
+          Compressatorium state:{' '}
+          <span className="cv-badge">{stateLabel(compressState)}</span>
+          {summary.compressatorium.version
+            ? ' · version ' + summary.compressatorium.version
+            : ''}
+        </p>
+      )}
       {!!capabilities.length && (
         <p>
           Compressatorium capabilities: {capabilities.join(', ')}
         </p>
+      )}
+      {!!capabilityDetails.length && (
+        <ul className="cv-capabilities" aria-label="Compressatorium capability details">
+          {capabilityDetails.map((detail) => (
+            <li key={detail.route + '/' + detail.tool + '/' + detail.mode}>
+              <b>{detail.route}</b>
+              {detail.tool ? ' · ' + detail.tool : ''}
+              {detail.mode ? ' · ' + detail.mode : ''}{' '}
+              <span className={'cv-badge ' + (detail.available ? 'cv-state-present' : 'cv-state-missing')}>
+                {detail.available ? 'Available' : 'Unavailable'}
+              </span>
+              {!detail.available && detail.reason ? <small>{detail.reason}</small> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!!mappingStatuses.length && (
+        <ul className="cv-capabilities" aria-label="Path mapping status">
+          {mappingStatuses.map((mapping) => (
+            <li key={mapping.local + '->' + mapping.remote}>
+              <code>{mapping.local}</code> → <code>{mapping.remote}</code>{' '}
+              <span className={'cv-badge ' + (mapping.ok ? 'cv-state-present' : 'cv-state-missing')}>
+                {mapping.ok ? 'OK' : 'Problem'}
+              </span>
+              {!mapping.ok && mapping.reason ? <small>{mapping.reason}</small> : null}
+            </li>
+          ))}
+        </ul>
       )}
       {note && <p role="status">{note}</p>}
     </section>
@@ -1097,17 +1917,18 @@ export function ConversionPage() {
   const [summaryError, setSummaryError] = useState(false)
   const [sources, setSources] = useState<ConversionSource[]>([])
   const [sourcesLoaded, setSourcesLoaded] = useState(false)
-  const [outputs, setOutputs] = useState<ConversionOutput[]>([])
   const [search, setSearch] = useState('')
   const [format, setFormat] = useState('')
   const [routeId, setRouteId] = useState('')
   const [selected, setSelected] = useState<number[]>([])
+  const [selectedOutputs, setSelectedOutputs] = useState<number[]>([])
+  const [provider, setProvider] = useState('')
   const [page, setPage] = useState(1)
   const [note, setNote] = useState('')
   const [jobKey, setJobKey] = useState(0)
   const [dataKey, setDataKey] = useState(0)
   const [jobActive, setJobActive] = useState(false)
-  const [planFor, setPlanFor] = useState<number[]>()
+  const [planFor, setPlanFor] = useState<{ packageIds: number[]; outputIds: number[] }>()
 
   const loadSummary = useCallback(async () => {
     try {
@@ -1125,19 +1946,9 @@ export function ConversionPage() {
     }
   }, [])
 
-  const loadOutputs = useCallback(async () => {
-    try {
-      const res = await api<{ outputs: ConversionOutput[] }>('/conversion/outputs')
-      setOutputs(res.outputs || [])
-    } catch {
-      setOutputs([])
-    }
-  }, [])
-
   useEffect(() => {
     void loadSummary()
-    void loadOutputs()
-  }, [loadSummary, loadOutputs, dataKey])
+  }, [loadSummary, dataKey])
 
   // Keep stats and outputs fresh while a job is running.
   useEffect(() => {
@@ -1178,12 +1989,40 @@ export function ConversionPage() {
   const refreshAll = useCallback(() => setDataKey((n) => n + 1), [])
   const jobStarted = useCallback(() => {
     setJobKey((n) => n + 1)
-    setNote('Conversion job started. Source packages stay read-only; outputs land in the output area.')
+    setNote('Conversion job started. Track it above or on the Jobs page.')
   }, [])
   const activeChanged = useCallback((active: boolean) => setJobActive(active), [])
 
   const routes = summary?.routes || []
   const route = routes.find((r) => r.id === routeId)
+  const providerOptions = route?.providers || []
+  // Keep the chosen provider only while the route offers it and it is
+  // available; otherwise fall back to the first available option. Routes
+  // without provider options send no provider (native default).
+  const effectiveProvider = providerOptions.length
+    ? providerOptions.some((o) => o.provider === provider && o.available)
+      ? provider
+      : providerOptions.find((o) => o.available)?.provider || ''
+    : ''
+  const convertAgain = (output: ConversionOutput) => {
+    setSelectedOutputs([Number(output.id)])
+    const nextRoute = (output.routes || []).find((id) =>
+      routes.some((r) => r.id === id && r.available),
+    )
+    if (nextRoute) setRouteId(nextRoute)
+    setNote(
+      'Output ' +
+        output.name +
+        ' selected as a conversion source. Choose a route and provider, then convert.',
+    )
+    document.querySelector('.cv')?.scrollIntoView({ behavior: 'smooth' })
+  }
+  const toggleOutput = (output: ConversionOutput) =>
+    setSelectedOutputs((ids) =>
+      ids.includes(Number(output.id))
+        ? ids.filter((id) => id !== Number(output.id))
+        : [...ids, Number(output.id)],
+    )
   const routeLabel = (id: string) => routes.find((r) => r.id === id)?.label || id
   const storageReady = !!summary?.workspaceAvailable && !!summary?.outputAvailable
 
@@ -1254,9 +2093,8 @@ export function ConversionPage() {
   return (
     <div className="cv">
       <p className="cv-intro">
-        Convert packages between formats on this server. Sources in the library stay read-only,
-        work happens in the workspace, and finished files land in the output area. Nothing is
-        written to a console and existing outputs are never overwritten.
+        Convert packages between formats on this server. Library sources stay read-only; finished
+        files land in the output area.
       </p>
       {summaryError ? (
         <div className="notice" role="alert">
@@ -1330,11 +2168,56 @@ export function ConversionPage() {
                     {formatLabel(r.sourceFormat)} → {formatLabel(r.targetFormat)}
                     {!r.available && ' · Unavailable' + (r.reason ? ': ' + r.reason : '')}
                   </small>
+                  {!!r.providers?.length && (
+                    <small>
+                      {r.providers
+                        .map(
+                          (o) =>
+                            providerLabel(o.provider) +
+                            ': ' +
+                            (o.available ? 'available' : 'unavailable') +
+                            ' (' +
+                            stateLabel(o.state) +
+                            ')' +
+                            (!o.available && o.reason ? ' - ' + o.reason : ''),
+                        )
+                        .join(' · ')}
+                    </small>
+                  )}
                 </span>
               </label>
             ))
           )}
         </fieldset>
+        {!!providerOptions.length && (
+          <fieldset className="cv-routes">
+            <legend>Conversion provider</legend>
+            {providerOptions.map((option) => (
+              <label
+                key={option.provider}
+                className={'cv-route' + (option.available ? '' : ' cv-route-unavailable')}
+              >
+                <input
+                  type="radio"
+                  name="conversion-provider"
+                  value={option.provider}
+                  checked={effectiveProvider === option.provider}
+                  disabled={!option.available}
+                  onChange={() => setProvider(option.provider)}
+                />
+                <span>
+                  <b>{providerLabel(option.provider)}</b>{' '}
+                  <span className="cv-badge">{stateLabel(option.state)}</span>
+                  <small>
+                    {option.available
+                      ? 'Available for this route.'
+                      : 'Unavailable' + (option.reason ? ': ' + option.reason : '.')}
+                  </small>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        )}
         {route && (route.id === 'god-to-iso' || formatLabel(route.targetFormat) === 'Reconstructed ISO') && (
           <ReconstructedIsoDisclaimer />
         )}
@@ -1368,11 +2251,21 @@ export function ConversionPage() {
         <div className="cv-bar cv-selection-bar">
           <span className="cv-selected-count" aria-live="polite">
             {fmt(selected.length)} source{selected.length === 1 ? '' : 's'} selected
+            {selectedOutputs.length
+              ? ' · ' + fmt(selectedOutputs.length) + ' output source' + (selectedOutputs.length === 1 ? '' : 's')
+              : ''}
           </span>
           <button type="button" disabled={!matchingIds.length} onClick={selectAllMatching}>
             Select all matching
           </button>
-          <button type="button" disabled={!selected.length} onClick={() => setSelected([])}>
+          <button
+            type="button"
+            disabled={!selected.length && !selectedOutputs.length}
+            onClick={() => {
+              setSelected([])
+              setSelectedOutputs([])
+            }}
+          >
             Select none
           </button>
           <button type="button" disabled={!matchingIds.length} onClick={invertMatching}>
@@ -1381,17 +2274,22 @@ export function ConversionPage() {
           <button
             type="button"
             className="primary"
-            disabled={!selected.length || !route?.available || !storageReady}
-            onClick={() => setPlanFor([...selected])}
+            disabled={
+              (!selected.length && !selectedOutputs.length) || !route?.available || !storageReady
+            }
+            onClick={() =>
+              setPlanFor({ packageIds: [...selected], outputIds: [...selectedOutputs] })
+            }
           >
-            Convert selected{selected.length ? ' (' + selected.length + ')' : ''}
+            Convert selected
+            {selected.length + selectedOutputs.length
+              ? ' (' + (selected.length + selectedOutputs.length) + ')'
+              : ''}
           </button>
         </div>
         <p className="cv-meta">
-          Selection is kept when you change pages, search or filters. Select all matching adds
-          every source matching the current search and filter that the chosen route can convert,
-          across all pages; Invert selection toggles only those sources; Select none clears the
-          whole selection. You will review a plan with estimated sizes before anything converts.
+          Selection is kept across pages, search and filters. You will review a plan with
+          estimated sizes before anything converts.
         </p>
         {selectedIncapable > 0 && (
           <p role="status">
@@ -1406,7 +2304,9 @@ export function ConversionPage() {
         )}
         {planFor && route && (
           <ConversionPlanDialog
-            packageIds={planFor}
+            packageIds={planFor.packageIds}
+            outputIds={planFor.outputIds}
+            provider={effectiveProvider}
             route={route.id}
             routeLabel={route.label}
             targetFormat={route.targetFormat}
@@ -1414,6 +2314,7 @@ export function ConversionPage() {
             onClose={() => setPlanFor(undefined)}
             onStarted={() => {
               setSelected([])
+              setSelectedOutputs([])
               jobStarted()
             }}
           />
@@ -1504,10 +2405,26 @@ export function ConversionPage() {
         )}
       </section>
 
-      <section className="panel cv-panel" aria-label="Conversion outputs">
-        <h2>Outputs</h2>
-        <ConversionOutputs outputs={outputs} />
-      </section>
+      <ConversionOutputsPanel
+        refreshKey={dataKey}
+        selectedIds={selectedOutputs}
+        onToggle={toggleOutput}
+        onConvertAgain={convertAgain}
+        onConvertSelected={() => {
+          setPlanFor({ packageIds: [...selected], outputIds: [...selectedOutputs] })
+          document.querySelector('.cv')?.scrollIntoView({ behavior: 'smooth' })
+        }}
+        convertDisabled={!route?.available || !storageReady}
+        onChanged={refreshAll}
+      />
+
+      <IsoAcquisition
+        enabled={!!summary?.settings.isoArchiveEnabled}
+        onStarted={() => {
+          setJobKey((n) => n + 1)
+          refreshAll()
+        }}
+      />
 
       <ConversionImports
         downloadsAvailable={summary?.downloadsAvailable ?? false}
@@ -1536,6 +2453,7 @@ export function ConversionDetailSection({
   const [previous, setPrevious] = useState<ConversionOutput[]>([])
   const [unavailable, setUnavailable] = useState(false)
   const [routeId, setRouteId] = useState('')
+  const [provider, setProvider] = useState('')
   const [estimate, setEstimate] = useState<ConversionPlan>()
   const [estimateNote, setEstimateNote] = useState('')
   const [planOpen, setPlanOpen] = useState(false)
@@ -1571,6 +2489,12 @@ export function ConversionDetailSection({
     (r) => r.available && routePool.includes(r.id),
   )
   const route = availableRoutes.find((r) => r.id === routeId) || availableRoutes[0]
+  const providerOptions = route?.providers || []
+  const effectiveProvider = providerOptions.length
+    ? providerOptions.some((o) => o.provider === provider && o.available)
+      ? provider
+      : providerOptions.find((o) => o.available)?.provider || ''
+    : ''
 
   // Dry-run plan for the focused package so the estimate and destination
   // are visible before the user commits to the plan dialog.
@@ -1579,7 +2503,11 @@ export function ConversionDetailSection({
     let live = true
     setEstimate(undefined)
     setEstimateNote('')
-    api<ConversionPlan>('/conversion/plan', { packageIds: [packageId], route: route.id })
+    api<ConversionPlan>('/conversion/plan', {
+      packageIds: [packageId],
+      route: route.id,
+      ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+    })
       .then((next) => {
         if (live) setEstimate(next)
       })
@@ -1589,7 +2517,7 @@ export function ConversionDetailSection({
     return () => {
       live = false
     }
-  }, [packageId, route?.id, sources])
+  }, [packageId, route?.id, sources, effectiveProvider])
 
   if (unavailable)
     return (
@@ -1656,6 +2584,29 @@ export function ConversionDetailSection({
                   ))}
                 </select>
               </label>
+              {!!providerOptions.length && (
+                <label>
+                  Conversion provider
+                  <select
+                    aria-label="Conversion provider"
+                    value={effectiveProvider}
+                    onChange={(e) => setProvider(e.target.value)}
+                  >
+                    {providerOptions.map((option) => (
+                      <option
+                        key={option.provider}
+                        value={option.provider}
+                        disabled={!option.available}
+                      >
+                        {providerLabel(option.provider)} · {stateLabel(option.state)}
+                        {option.available
+                          ? ''
+                          : ' · unavailable' + (option.reason ? ': ' + option.reason : '')}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               {estimate ? (
                 <p aria-live="polite">
                   Estimated size {bytes(estimate.totalEstimatedBytes)} · destination{' '}
@@ -1707,6 +2658,7 @@ export function ConversionDetailSection({
       {planOpen && route && (
         <ConversionPlanDialog
           packageIds={[packageId]}
+          provider={effectiveProvider}
           route={route.id}
           routeLabel={route.label}
           targetFormat={route.targetFormat}

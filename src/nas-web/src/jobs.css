@@ -1,0 +1,186 @@
+/* Unified Jobs page + dashboard card + nav badge. Theme variables only. */
+.jobs {
+  container-type: inline-size;
+  min-width: 0;
+  font-size: 14px;
+  display: grid;
+  gap: 18px;
+}
+.jobs-intro,
+.jobs-meta {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.jobs-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 14px;
+}
+.jobs-stat {
+  display: grid;
+  gap: 5px;
+  padding: 16px;
+}
+.jobs-stat span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.jobs-stat b {
+  font-size: clamp(20px, 1.8vw, 28px);
+  letter-spacing: -0.6px;
+  font-weight: 660;
+}
+.jobs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+}
+.jobs-bar label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  flex: 1 1 180px;
+  max-width: 280px;
+}
+.jobs-bar :is(select, button) {
+  min-height: 38px;
+}
+.jobs-section {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.jobs-count {
+  color: var(--muted);
+  font-weight: 500;
+}
+.jobs-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr));
+  gap: 14px;
+}
+.jobs-card {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  padding: 18px;
+}
+.jobs-card header {
+  align-items: flex-start;
+}
+.jobs-card header small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 3px;
+  line-height: 1.45;
+}
+.jobs-card p {
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.jobs-progress {
+  height: 10px;
+  border-radius: 5px;
+  background: var(--soft);
+  overflow: hidden;
+}
+.jobs-progress span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
+.jobs-progress-indeterminate span {
+  width: 40%;
+  animation: jobs-progress-slide 1.2s ease-in-out infinite alternate;
+}
+@keyframes jobs-progress-slide {
+  from {
+    transform: translateX(-60%);
+  }
+  to {
+    transform: translateX(210%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .jobs-progress-indeterminate span {
+    animation: none;
+    width: 100%;
+    opacity: 0.5;
+  }
+  .jobs-progress span {
+    transition: none;
+  }
+}
+.jobs-error {
+  color: var(--danger);
+}
+.jobs-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.jobs-actions button {
+  min-height: 38px;
+}
+.badge.running,
+.badge.queued {
+  color: var(--accent);
+  background: var(--selected);
+}
+.badge.paused,
+.badge.cancelled {
+  color: var(--muted);
+}
+/* Dashboard summary card */
+.jobs-dashboard {
+  display: grid;
+  gap: 12px;
+  margin-top: 18px;
+}
+.jobs-dashboard .jobs-stat {
+  padding: 6px 0;
+}
+.jobs-dashboard header a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent);
+  font-weight: 550;
+  font-size: 13px;
+}
+.jobs-dashboard header a svg {
+  width: 15px;
+  height: 15px;
+}
+/* Global active-jobs indicator in the nav */
+.nav-badge {
+  margin-left: auto;
+  min-width: 22px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--selected);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 650;
+  text-align: center;
+}
+@container (max-width: 720px) {
+  .jobs-bar label {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+  .jobs-bar button {
+    flex: 1 1 auto;
+  }
+}
+@media (max-width: 720px) {
+  .jobs-actions > button {
+    flex: 1 1 auto;
+  }
+}

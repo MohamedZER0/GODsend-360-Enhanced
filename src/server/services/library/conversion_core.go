@@ -76,6 +76,23 @@ type ConversionRouteInfo struct {
 	Available    bool
 	// UnavailableReason is set when Available is false.
 	UnavailableReason string
+	// ReasonKind classifies UnavailableReason ("" when available):
+	// disabled, not_configured, missing_mapping, missing_binary,
+	// unsupported_version, invalid_credentials, provider_unavailable.
+	ReasonKind string
+	// Providers lists per-provider availability for routes that can
+	// run natively and/or via Compressatorium (iso-to-xiso, iso-to-zar).
+	Providers []ConversionProviderOption
+}
+
+// ConversionProviderOption is one provider's availability for a route.
+// State is connected, configured, available or unsupported.
+type ConversionProviderOption struct {
+	Provider   string // native | compressatorium
+	Available  bool
+	State      string
+	ReasonKind string
+	Reason     string
 }
 
 var conversionRoutes = []ConversionRouteInfo{

@@ -49,11 +49,25 @@ type Compressatorium struct {
 
 func (p *Compressatorium) Name() string { return "compressatorium" }
 
+// CompressatoriumCapability details one route's external-tool state.
+// ReasonKind is one of "", "missing_binary", "unsupported_version",
+// "invalid_credentials", "provider_unavailable".
+type CompressatoriumCapability struct {
+	Route      string `json:"route"`
+	Tool       string `json:"tool"`
+	Mode       string `json:"mode"`
+	Available  bool   `json:"available"`
+	ReasonKind string `json:"reasonKind"`
+	Reason     string `json:"reason"`
+}
+
 // CompressatoriumStatus is a connection-test result. Capabilities are
-// conversion route ids ("iso-to-zar", "iso-to-xiso-external").
+// conversion route ids ("iso-to-zar", "iso-to-xiso-external");
+// Details carries the per-route tool/mode/reason breakdown.
 type CompressatoriumStatus struct {
 	Version      string
 	Capabilities []string
+	Details      []CompressatoriumCapability
 }
 
 // CompressatoriumJob is one external job's normalized state.
@@ -211,68 +225,143 @@ func (p *Compressatorium) do(ctx context.Context, method, path string, payload a
 	return data, nil
 }
 
+// compressatoriumTools maps routes to upstream tool plugin ids and
+// job modes. Upstream pacnpal v4.6.0: GET /api/tools returns plugin
+// ids {available:[...],unavailable:[...]}; the Xbox tool id is
+// "xiso" (mode xiso_rewrite) and ZAR is tool id "rom_converto"
+// (mode zar_compress, added in v4.6.0). Legacy aliases are accepted
+// for older/other builds that reported mode names as tool ids.
+var compressatoriumTools = []struct {
+	route, tool, mode string
+	aliases           []string
+}{
+	{"iso-to-zar", "rom_converto", "zar_compress", []string{"rom_converto", "zar", "zar_compress"}},
+	{"iso-to-xiso-external", "xiso", "xiso_rewrite", []string{"xiso", "xiso_rewrite"}},
+}
+
+func compressatoriumDetails(available, unavailable []string) []CompressatoriumCapability {
+	has := func(list []string, aliases []string) bool {
+		for _, a := range aliases {
+			for _, v := range list {
+				if v == a {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	details := []CompressatoriumCapability{}
+	for _, t := range compressatoriumTools {
+		d := CompressatoriumCapability{Route: t.route, Tool: t.tool, Mode: t.mode}
+		switch {
+		case has(available, t.aliases):
+			d.Available = true
+		case has(unavailable, t.aliases):
+			d.ReasonKind = "missing_binary"
+			d.Reason = "reported unavailable by server: missing binary or prerequisites"
+		default:
+			d.ReasonKind = "unsupported_version"
+			if t.route == "iso-to-zar" {
+				d.Reason = "tool rom_converto not reported; ZAR requires Compressatorium v4.6.0 or newer"
+			} else {
+				d.Reason = "tool xiso not reported by this Compressatorium version"
+			}
+		}
+		details = append(details, d)
+	}
+	return details
+}
+
+func compressatoriumErrorDetails(err error) []CompressatoriumCapability {
+	kind, reason := "provider_unavailable", "Compressatorium is unreachable"
+	if KindOf(err) == KindAuth {
+		kind, reason = "invalid_credentials", "Compressatorium rejected the configured token"
+	}
+	details := []CompressatoriumCapability{}
+	for _, t := range compressatoriumTools {
+		details = append(details, CompressatoriumCapability{
+			Route: t.route, Tool: t.tool, Mode: t.mode,
+			ReasonKind: kind, Reason: reason,
+		})
+	}
+	return details
+}
+
 // Test probes /health (falling back to /api/version) and /api/tools,
-// mapping tool availability to route capabilities.
+// mapping tool availability to route capabilities with reasons. On
+// auth/unreachable errors the returned status still carries Details
+// (invalid_credentials / provider_unavailable) alongside the error.
 func (p *Compressatorium) Test(ctx context.Context) (CompressatoriumStatus, error) {
-	status := CompressatoriumStatus{Capabilities: []string{}}
+	status := CompressatoriumStatus{Capabilities: []string{}, Details: []CompressatoriumCapability{}}
 	health, err := p.do(ctx, http.MethodGet, "/health", nil)
-	if err != nil {
+	if err != nil && KindOf(err) != KindNotFound {
+		status.Details = compressatoriumErrorDetails(err)
 		return status, err
 	}
-	var healthBody struct {
-		Status  string `json:"status"`
-		Version string `json:"version"`
-	}
-	if json.Unmarshal(health, &healthBody) == nil {
-		status.Version = healthBody.Version
+	if err == nil {
+		var healthBody struct {
+			Status  string `json:"status"`
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(health, &healthBody) == nil {
+			status.Version = healthBody.Version
+		}
 	}
 	if status.Version == "" {
-		if version, err := p.do(ctx, http.MethodGet, "/api/version", nil); err == nil {
+		if version, verr := p.do(ctx, http.MethodGet, "/api/version", nil); verr == nil {
 			var versionBody struct {
 				Version string `json:"version"`
 			}
 			if json.Unmarshal(version, &versionBody) == nil {
 				status.Version = versionBody.Version
 			}
+		} else if err != nil {
+			status.Details = compressatoriumErrorDetails(verr)
+			return status, verr
 		}
 	}
 	tools, err := p.do(ctx, http.MethodGet, "/api/tools", nil)
 	if err != nil {
+		status.Details = compressatoriumErrorDetails(err)
 		return status, err
 	}
-	available, err := parseToolList(tools)
+	available, unavailable, err := parseToolLists(tools)
 	if err != nil {
 		return status, providerError(p.Name(), "tools", KindMalformed, "malformed tools response")
 	}
-	for _, tool := range available {
-		switch tool {
-		case "zar_compress", "zar":
-			status.Capabilities = append(status.Capabilities, "iso-to-zar")
-		case "xiso_rewrite", "xiso":
-			status.Capabilities = append(status.Capabilities, "iso-to-xiso-external")
+	status.Details = compressatoriumDetails(available, unavailable)
+	for _, d := range status.Details {
+		if d.Available {
+			status.Capabilities = append(status.Capabilities, d.Route)
 		}
 	}
 	return status, nil
 }
 
-// parseToolList accepts {"available":[...]} where entries are strings
-// or objects with a name/id/mode field, plus a bare array form.
-func parseToolList(data []byte) ([]string, error) {
+// parseToolLists accepts {"available":[...],"unavailable":[...]}
+// where entries are strings or objects with a name/id/mode field,
+// plus a bare array form (treated as available).
+func parseToolLists(data []byte) (available, unavailable []string, err error) {
 	var wrapped struct {
 		Available   []json.RawMessage `json:"available"`
 		Unavailable []json.RawMessage `json:"unavailable"`
 	}
-	entries := []json.RawMessage{}
-	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.Available != nil {
-		entries = wrapped.Available
-	} else if err := json.Unmarshal(data, &entries); err != nil {
-		return nil, err
+	if json.Unmarshal(data, &wrapped) == nil && (wrapped.Available != nil || wrapped.Unavailable != nil) {
+		return parseToolEntries(wrapped.Available), parseToolEntries(wrapped.Unavailable), nil
 	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, nil, err
+	}
+	return parseToolEntries(entries), []string{}, nil
+}
+
+func parseToolEntries(entries []json.RawMessage) []string {
 	out := []string{}
 	for _, entry := range entries {
 		var name string
 		if json.Unmarshal(entry, &name) == nil && name != "" {
-			out = append(out, strings.ToLower(name))
+			out = append(out, strings.ToLower(strings.TrimSpace(name)))
 			continue
 		}
 		var obj struct {
@@ -281,19 +370,19 @@ func parseToolList(data []byte) ([]string, error) {
 			Mode string `json:"mode"`
 		}
 		if json.Unmarshal(entry, &obj) == nil {
-			name = obj.Name
+			name = obj.ID
 			if name == "" {
-				name = obj.ID
+				name = obj.Name
 			}
 			if name == "" {
 				name = obj.Mode
 			}
 			if name != "" {
-				out = append(out, strings.ToLower(name))
+				out = append(out, strings.ToLower(strings.TrimSpace(name)))
 			}
 		}
 	}
-	return out, nil
+	return out
 }
 
 // Submit starts an external job for a shared-volume file path.

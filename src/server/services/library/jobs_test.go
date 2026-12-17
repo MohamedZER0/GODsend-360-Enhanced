@@ -100,7 +100,7 @@ func TestJobsMigrationAndRecovery(t *testing.T) {
 	putFixture(t, root, "game", syntheticHeader(2, 1))
 	x := openFixture(t, data, root)
 	mustScan(t, x, Options{})
-	if _, err := x.db.Exec("DROP TABLE conversion_job_items; DROP TABLE conversion_jobs; DROP TABLE conversion_outputs; DROP TABLE title_update_job_items; DROP TABLE title_update_jobs; DROP TABLE title_updates; DROP TABLE title_update_checks; DROP TABLE metadata_job_items; DROP TABLE metadata_jobs; DROP TABLE artwork; DROP TABLE app_settings; DROP TABLE provider_config; DROP TABLE package_metadata; DROP TABLE title_metadata; DROP TABLE scan_jobs; PRAGMA user_version=2"); err != nil {
+	if _, err := x.db.Exec("DROP TABLE iso_candidates; DROP TABLE conversion_job_items; DROP TABLE conversion_jobs; DROP TABLE conversion_outputs; DROP TABLE title_update_job_items; DROP TABLE title_update_jobs; DROP TABLE title_updates; DROP TABLE title_update_checks; DROP TABLE metadata_job_items; DROP TABLE metadata_jobs; DROP TABLE artwork; DROP TABLE app_settings; DROP TABLE provider_config; DROP TABLE package_metadata; DROP TABLE title_metadata; DROP TABLE scan_jobs; PRAGMA user_version=2"); err != nil {
 		t.Fatal(err)
 	}
 	x.Close()

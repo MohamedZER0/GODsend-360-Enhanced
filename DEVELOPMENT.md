@@ -1,5 +1,16 @@
 # GODsend 360 Enhanced development guide
 
+## v1.0.0 stable (schema 8)
+
+Final milestone: Compressatorium capability fix (upstream tool id
+`rom_converto` provides `zar_compress` from v4.6.0), chained
+conversions from outputs/imports, searchable output inventory with
+re-verify and safe removal, original ISO acquisition with a
+separate Internet Archive allowlist, unified Jobs page, UI polish,
+fork documentation and production deployment configuration.
+Stable publication: main only, approval gate, tags `v1.0.0`,
+`latest` and `sha-<commit>` at one verified digest.
+
 ## Phase 5C Conversion Workshop and Compressatorium (version 0.7.0 preview)
 
 Phase 5C adds conversion to the Enhanced NAS without weakening the

@@ -651,7 +651,7 @@ func TestMigrationV5ToV6(t *testing.T) {
 	}
 	// Simulate a Phase 5A.1 (schema v5) catalog. Settings live in
 	// app_settings (schema 4) and must survive.
-	if _, err := idx.db.Exec(`DROP TABLE conversion_job_items; DROP TABLE conversion_jobs; DROP TABLE conversion_outputs; DROP TABLE title_update_job_items; DROP TABLE title_update_jobs;
+	if _, err := idx.db.Exec(`DROP TABLE iso_candidates; DROP TABLE conversion_job_items; DROP TABLE conversion_jobs; DROP TABLE conversion_outputs; DROP TABLE title_update_job_items; DROP TABLE title_update_jobs;
 	 DROP TABLE title_updates; DROP TABLE title_update_checks; PRAGMA user_version=5`); err != nil {
 		t.Fatal(err)
 	}
@@ -659,7 +659,7 @@ func TestMigrationV5ToV6(t *testing.T) {
 	idx = openFixture(t, data, root)
 	defer idx.Close()
 	var version int
-	if err := idx.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 7 {
+	if err := idx.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 8 {
 		t.Fatalf("version = %d %v", version, err)
 	}
 	if p, err := idx.Query(t.Context(), Filter{}); err != nil || p.Total != 1 {

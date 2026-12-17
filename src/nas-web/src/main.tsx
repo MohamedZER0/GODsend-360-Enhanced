@@ -36,6 +36,7 @@ import {
   CheckCircle2,
   Database,
   Activity,
+  ListTodo,
   Sun,
   Moon,
   type LucideIcon,
@@ -43,6 +44,7 @@ import {
 import { Library } from './Library'
 import { TitleUpdatesPage, TitleUpdateSummaryPanel } from './TitleUpdates'
 import { ConversionPage } from './Conversion'
+import { JobsPage, JobsSummaryCard, type JobsSummary } from './Jobs'
 import { ProvidersPanel } from './Providers'
 import { Xbox } from './Xbox'
 import { api, bytes, session, when, messages, type Session, type Dashboard, type Job } from './api'
@@ -57,18 +59,22 @@ const nav: [string, string, LucideIcon][] = [
   ['xex', 'XEX Games', FolderOpen],
   ['xbla', 'XBLA Games', Joystick],
   ['dlc', 'DLC', Puzzle],
-  ['update', 'Title Updates', FileUp],
-  ['title-updates', 'Title Update Manager', RefreshCw],
-  ['conversion-workshop', 'Conversion Workshop', Repeat],
+  // Collection of update packages already in the library; checking for and
+  // staging new updates lives in the Title Update Manager (Management).
+  ['update', 'Title Update Packages', FileUp],
   ['avatar', 'Avatar Items', Shirt],
   ['other', 'Other Content', Shapes],
+  ['jobs', 'Jobs', ListTodo],
+  ['title-updates', 'Title Update Manager', RefreshCw],
+  ['conversion-workshop', 'Conversion Workshop', Repeat],
   ['xbox', 'Xbox 360', Joystick],
   ['verification', 'Library Verification', ShieldCheck],
   ['history', 'Scan History', History],
   ['logs', 'Logs', ScrollText],
   ['settings', 'Settings', Settings],
 ]
-const section: Record<string, string> = { games: 'Collections', verification: 'Management' }
+// First route of each nav group carries its section heading.
+const section: Record<string, string> = { library: 'Collections', jobs: 'Management' }
 const fmt = (n: number) => n.toLocaleString('en')
 const errorText = (e: unknown) => (e instanceof Error ? e.message : 'Request failed.')
 function Brand() {
@@ -81,7 +87,7 @@ function Brand() {
         />
       </svg>
       <b>
-        GODsend <span>360</span>
+        GODsend <span>360</span> <small>Enhanced</small>
       </b>
     </div>
   )
@@ -141,6 +147,8 @@ function App() {
     set(s)
   }
   useEffect(() => {
+    document.documentElement.dataset.theme = preferences().theme
+    document.title = 'Sign in · GODsend 360 Enhanced'
     const expire = () => update({ authenticated: false, configured: true })
     window.addEventListener('expired', expire)
     api<Session>('/auth/session')
@@ -235,6 +243,7 @@ function Workspace({ user, update }: { user: Session; update: (s: Session) => vo
     [compact, collapse] = useState(false)
   const [data, setData] = useState<Dashboard>(),
     [jobs, setJobs] = useState<Job[]>([]),
+    [jobsSummary, setJobsSummary] = useState<JobsSummary>(),
     [err, setErr] = useState('')
   const [modal, show] = useState<{ cancel?: number; proof?: string; empty: boolean }>(),
     [loading, busy] = useState(false)
@@ -248,6 +257,27 @@ function Workspace({ user, update }: { user: Session; update: (s: Session) => vo
   useEffect(() => {
     document.documentElement.dataset.theme = prefs.theme
   }, [prefs.theme])
+  useEffect(() => {
+    document.title = title + ' · GODsend 360 Enhanced'
+  }, [title])
+  // Global active-jobs indicator: poll the unified summary (faster while
+  // anything is active or queued). Failures keep the last known badge.
+  const jobsLive = (jobsSummary?.active || 0) + (jobsSummary?.queued || 0)
+  useEffect(() => {
+    let alive = true
+    const load = () =>
+      api<JobsSummary>('/jobs/summary')
+        .then((next) => {
+          if (alive) setJobsSummary(next)
+        })
+        .catch(() => {})
+    void load()
+    const timer = setInterval(load, jobsLive > 0 ? 3000 : 10000)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [jobsLive > 0])
   useEffect(() => {
     function handle() {
       go(location.hash.slice(1))
@@ -344,6 +374,14 @@ function Workspace({ user, update }: { user: Session; update: (s: Session) => vo
             >
               <Icon />
               {label}
+              {k === 'jobs' && jobsLive > 0 && (
+                <span
+                  className="nav-badge"
+                  aria-label={jobsLive + ' active or queued job' + (jobsLive === 1 ? '' : 's')}
+                >
+                  {jobsLive}
+                </span>
+              )}
             </a>
           </div>
         ))}
@@ -469,7 +507,9 @@ function Workspace({ user, update }: { user: Session; update: (s: Session) => vo
           {!data ? (
             !err && <p role="status">Loading catalog…</p>
           ) : key === 'dashboard' ? (
-            <Overview data={data} jobs={jobs} />
+            <Overview data={data} jobs={jobs} jobsSummary={jobsSummary} />
+          ) : key === 'jobs' ? (
+            <JobsPage />
           ) : key === 'title-updates' ? (
             <TitleUpdatesPage />
           ) : key === 'conversion-workshop' ? (
@@ -563,7 +603,15 @@ const colors = [
   '#b6cd68',
   '#9e9e9e',
 ]
-function Overview({ data, jobs }: { data: Dashboard; jobs: Job[] }) {
+function Overview({
+  data,
+  jobs,
+  jobsSummary,
+}: {
+  data: Dashboard
+  jobs: Job[]
+  jobsSummary?: JobsSummary
+}) {
   const { stats: s, lastIndexedAt, current } = data
   const cats = [
     ['god', 'GOD Games'],
@@ -571,7 +619,7 @@ function Overview({ data, jobs }: { data: Dashboard; jobs: Job[] }) {
     ['xex', 'XEX Games'],
     ['xbla', 'XBLA Games'],
     ['dlc', 'DLC'],
-    ['update', 'Title Updates'],
+    ['update', 'Title Update Packages'],
     ['avatar', 'Avatar Items'],
     ['other', 'Other Content'],
   ]
@@ -691,6 +739,7 @@ function Overview({ data, jobs }: { data: Dashboard; jobs: Job[] }) {
           </div>
         </section>
       </div>
+      <JobsSummaryCard summary={jobsSummary} />
       <TitleUpdateSummaryPanel />
       <HistoryPanel jobs={jobs.slice(0, 4)} preview />
     </>
@@ -777,10 +826,10 @@ function Logs() {
             </div>
           ))
         ) : (
-          <p>No requests recorded.</p>
+          <p className="empty">No requests recorded.</p>
         )
       ) : (
-        <p>Loading…</p>
+        <p role="status">Loading logs…</p>
       )}
     </section>
   )
