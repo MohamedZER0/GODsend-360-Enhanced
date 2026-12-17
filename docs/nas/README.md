@@ -1,6 +1,6 @@
-# NAS library management · 0.5.1
+# NAS library management · 0.6.0
 
-The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no download, console write, installation or conversion routes. Phase 5A/5A.1 adds logical game grouping, metadata corrections, optional disabled-by-default artwork/metadata providers and a persistent batch metadata/artwork job; the library mount stays read-only and artwork caches under `/data`. The existing desktop application and Docker image have separate entry points.
+The Linux service embeds its own React client. It opens the local SQLite inventory and serves a single administrator. It has no console write, installation or conversion routes. Phase 5A/5A.1 adds logical game grouping, metadata corrections, optional disabled-by-default artwork/metadata providers and a persistent batch metadata/artwork job; the library mount stays read-only and artwork caches under `/data`. Phase 5B adds the Title Update Manager: opt-in update checks and explicitly requested downloads staged under a separate writable `/downloads` area. Downloads are staging only; nothing is ever installed or activated on a console. The existing desktop application and Docker image have separate entry points.
 
 [Phase 4 vulnerability review](security-report.md)
 
@@ -26,7 +26,7 @@ The race run needs a native C toolchain. Playwright creates disposable storage, 
 
 ## First run and recovery
 
-Use an unprivileged service account. Mount the library read-only at `/library` and private persistent storage separately at `/data`. Override with `-library` and `-data` consistently for every command. Restrict access to backups, private keys and the entire data directory. Use a local filesystem with SQLite locking. Run a single service per catalog.
+Use an unprivileged service account. Mount the library read-only at `/library` and private persistent storage separately at `/data`. Mount a writable downloads staging directory at `/downloads` (`NAS_DOWNLOADS` in Compose, `-downloads` flag or `NAS_DOWNLOADS_DIR`); without it, title-update downloads and local imports are disabled while checks and the library keep working. Override with `-library`, `-data` and `-downloads` consistently for every command. Restrict access to backups, private keys and the entire data directory. Use a local filesystem with SQLite locking. Run a single service per catalog.
 
 With the service stopped, run the following in Bash as the service account. Set ADMIN_NAME to your chosen username. Supply 1–64 ASCII letters, digits, underscores, dots or hyphens. Choose a unique password of 12–1024 bytes. Disable shell tracing.
 
@@ -56,6 +56,7 @@ The default listener is :8080. Use direct TLS 1.2 or newer. Forwarded headers co
 - A background worker owns each scan. SQLite schema 3 records jobs and prevents competing active jobs. Successful publication commits the catalog and job result together. Failures, cancellation before commit and interrupted jobs retain the previous generation. Restart marks abandoned jobs interrupted. Cancellation can lose a race with publication.
 - The dashboard distinguishes an absent root from a changed device or inode. Existing inventory stays browsable offline. Device numbers can change after container recreation and identity cannot prove volume provenance. Inspect the mount locally before approving any replacement. Approval binds to the observed identity and expires on service restart. Empty inventory requires independent approval and can mark all present entries missing.
 - External providers are disabled by default and only contacted on explicit refresh/test. XboxUnity uses a fixed host allowlist over HTTPS (legacy HTTP artwork references are upgraded to HTTPS for trusted XboxUnity hosts only). Xbox CDN is a frozen legacy catalog: HTTPS catalog queries, plus plain-HTTP box art from the exact `download.xbox.com` host only when the separate "Allow legacy HTTP artwork" opt-in (`allowLegacyHttpArtwork`, off by default) is enabled (no TLS available there; credentials are never sent over HTTP and images are validated/re-encoded; with the opt-in off it provides metadata only and blocked artwork is reported, not silently skipped); its discontinued CoverArt endpoint is not used, and failure backoff plus health reporting prevent hammering it. RomM uses the operator-configured host (LAN addresses allowed, link-local/cloud-metadata destinations always rejected). Redirects are revalidated and credentials are stripped across hosts. Artwork is validated/re-encoded, cached under `/data` with a size limit, and served locally; provider secrets never appear in responses, logs or URLs. Enabling a provider requires outbound network access from the container to that provider only.
+- Title update providers are opt-in and off by default. XboxUnity title updates require both the XboxUnity provider and the separate title-update opt-in; Internet Archive requires its own opt-in plus an operator allowlist of item identifiers, and restricted items or private files are skipped with no credentials ever sent. Checks run sequentially (XboxUnity answers slowly) and results are cached. Downloads are explicit update IDs only: compatible updates may download, unknown compatibility needs an explicit override, incompatible updates never download, and batches need confirmation. Files stream to `/downloads/title-updates/<TITLEID>/` as `.part` files with size caps, free-space checks, SHA-256 hashing, header validation (content type `000B0000`, confirmed TUPD, title/media/base/ContentID evidence) and atomic rename; symlink and traversal escapes are rejected and duplicates are detected by ContentID/SHA-256. Pausing cancels the in-flight download and removes its `.part` file (no Range support upstream), so resume restarts that item. Local imports read operator-placed files from `/downloads/imports` by basename only. Staged updates are never installed or activated.
 - Verification reports scanner findings. An external SHA-256 reference match proves only equality to that reference. Xbox signatures and internal STFS/SVOD hash chains remain unverified. No checksum submission, repair or persistent checksum results are offered here.
 
 ## HTTP contract
@@ -85,6 +86,20 @@ GET /healthz and GET /readyz are public minimal probes. Readiness returns 503 be
 | GET | /library/metadata-jobs/{id}/items | Per-title job items (status filter, limit, offset) |
 | POST | /library/metadata-jobs/{id}/pause\|resume\|cancel\|retry-failed | Control a batch job; 202 job |
 | GET/POST | /library/metadata-settings | Provider priority, auto-retrieve-missing (opt-in, default off), concurrency/timeout/rate-limit settings |
+| GET | /title-updates/summary | Downloads availability/free bytes, checked/local/compatible/unknown game counts, pending/failed downloads, activeJobId |
+| GET | /title-updates/games | Manager games list: search, filter=all\|compatible\|unknown\|local\|unchecked |
+| GET | /title-updates/titles/{titleId} | Bases, local catalog updates, discovered/staged updates with computed compatibility, check state |
+| POST | /title-updates/titles/{titleId}/check | Start a single-title check job; 202 job |
+| POST | /title-updates/check | Start a check job {titleIds? or all}; 202 job |
+| POST | /title-updates/download | Start a download job {updateIds, confirm?, allowUnknown?}; 202 job |
+| GET | /title-updates/jobs | Title update jobs, newest first |
+| GET | /title-updates/jobs/{id} | One job with progress counts and byte/speed totals |
+| GET | /title-updates/jobs/{id}/items | Per-title/per-update job items |
+| POST | /title-updates/jobs/{id}/pause\|resume\|cancel\|retry-failed | Control a title update job; 202 job |
+| POST | /title-updates/updates/{id}/verify | Rehash and header-check a staged download |
+| GET | /title-updates/imports | Files waiting in /downloads/imports and availability |
+| POST | /title-updates/import | Import one file by basename into staging; 201 update |
+| GET/POST | /title-updates/settings | XboxUnity/Internet Archive opt-ins, archive allowlist, downloads availability, XboxUnity provider state |
 | GET | /providers | Provider settings without secrets, provider health, plus artwork cache usage/limit |
 | POST | /providers/{name} | Save provider enablement/config (RomM: allowExternalArtwork opt-in; Xbox CDN: allowLegacyHttpArtwork opt-in, default off); secret is write-only |
 | POST | /providers/{name}/test | Test an enabled provider connection |
@@ -102,7 +117,7 @@ GET /healthz and GET /readyz are public minimal probes. Readiness returns 503 be
 
 List routes accept limit (1–500, default 50), offset (default 0), search, kind (including games and other), format, validation, contentType and titleId (eight hex digits each). Sort with `sort=name|size|kind|title_id|validation|id` and `desc=true|false`. Default results cover present packages. Request `missing=true` separately for missing rows. Send each parameter once.
 
-Package fields include id, name (effective display name), originalName, canonicalTitle, userTitle, metadataProvider, coverArtworkId, publisher, kind, format, contentType, titleId, mediaId, contentId, titleHint, typeHint, disc, discs, version, baseVersion, size in bytes, modifiedAt, validation, issues, legacyCache, updateConfirmed and missing. Directory hints are provisional. Missing metadata may be empty or zero. Matches pair baseId and updateId with compatibility and reason. Unknown evidence stays unknown. No result authorizes installation.
+Package fields include id, name (effective display name), originalName, canonicalTitle, userTitle, metadataProvider, coverArtworkId, publisher, kind, format, contentType, titleId, mediaId, contentId, titleHint, typeHint, disc, discs, version, baseVersion, tuNumber, size in bytes, modifiedAt, validation, issues, legacyCache, updateConfirmed and missing. Directory hints are provisional. Missing metadata may be empty or zero. Matches pair baseId and updateId with compatibility and reason. Unknown evidence stays unknown. No result authorizes installation.
 
 Poll the job returned by POST with `{"full":false}` for incremental scans or `{"full":true}` for a full read. Jobs expose id, full, status, started, durationMs, seen and an optional error code. Status progresses from running to completed, failed, interrupted or canceled. For a verified replacement send acceptMount true with the latest dashboard mountConfirmation. Only send allowEmpty true after separately verifying an intentionally empty library.
 

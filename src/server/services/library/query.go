@@ -287,8 +287,8 @@ func (i *Index) game(ctx context.Context, titleID, prefix, order string) (Game, 
 		if update.Kind != "update" {
 			continue
 		}
-		if update.UpdateConfirmed && update.Version != 0 && trustedMetadata(update) {
-			versions[update.Version] = true
+		if n := tuNumberOf(update); update.UpdateConfirmed && n != 0 && trustedMetadata(update) {
+			versions[n] = true
 		}
 		// Reject pathological Cartesian products from untrusted metadata.
 		// Callers can still page through the individual records with Query.
@@ -325,7 +325,21 @@ func knownID(value string) bool {
 	return id.MatchString(value) && value != "00000000" && value != "FFFFFFFF"
 }
 
+// tuNumberOf returns the decoded TU number, falling back to Version for
+// catalog rows scanned before TUNumber existed (the legacy encoding
+// stored the update version there).
+func tuNumberOf(update Item) uint32 {
+	if update.TUNumber != 0 {
+		return update.TUNumber
+	}
+	return update.Version
+}
+
 // A compatible result is a metadata match only, never approval to install.
+// A confirmed update with a positive TU number whose title, media and
+// base version match the base package is compatible; the TU number need
+// not exceed the base version (TU18 targets base version 2, and TU1 can
+// target a higher base version).
 func compatibility(base, update Item) (string, string) {
 	switch {
 	case !update.UpdateConfirmed:
@@ -342,10 +356,8 @@ func compatibility(base, update Item) (string, string) {
 		return "incompatible", "base version mismatch"
 	case !knownID(base.MediaID) || !knownID(update.MediaID):
 		return "unknown", "missing media ID"
-	case base.Version == 0 || update.BaseVersion == 0 || update.Version == 0:
+	case base.Version == 0 || update.BaseVersion == 0 || tuNumberOf(update) == 0:
 		return "unknown", "missing version"
-	case update.Version <= base.Version:
-		return "unknown", "no newer version"
 	default:
 		return "compatible", "title, media and base version match"
 	}

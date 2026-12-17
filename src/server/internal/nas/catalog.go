@@ -66,6 +66,7 @@ type packageDTO struct {
 	Discs            uint8    `json:"discs"`
 	Version          uint32   `json:"version"`
 	BaseVersion      uint32   `json:"baseVersion"`
+	TUNumber         uint32   `json:"tuNumber"`
 	Size             int64    `json:"size"`
 	ModifiedAt       string   `json:"modifiedAt"`
 	Issues           []string `json:"issues"`
@@ -160,7 +161,7 @@ func (pr projector) project(it library.Item, missing bool) packageDTO {
 		TitleID: it.TitleID, MediaID: it.MediaID, ContentID: it.ContentID,
 		TitleHint: it.TitleHint, TypeHint: it.TypeHint,
 		Publisher: displayText(it.Publisher), Format: it.Format, Validation: it.Validation,
-		Disc: it.Disc, Discs: it.Discs, Version: it.Version, BaseVersion: it.BaseVersion,
+		Disc: it.Disc, Discs: it.Discs, Version: it.Version, BaseVersion: it.BaseVersion, TUNumber: it.TUNumber,
 		Size: it.Size, Issues: append([]string{}, it.Issues...), LegacyCache: it.LegacyCache,
 		UpdateConfirmed: it.UpdateConfirmed, Missing: missing,
 	}

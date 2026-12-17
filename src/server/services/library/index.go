@@ -151,6 +151,23 @@ var migrations = []string{
  CREATE INDEX metadata_job_history ON metadata_jobs(status,id);
  CREATE TABLE metadata_job_items(job_id INTEGER NOT NULL,title_id TEXT NOT NULL,name TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending',metadata_ok INTEGER NOT NULL DEFAULT 0,artwork_ok INTEGER NOT NULL DEFAULT 0,artwork_stored INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,error_kind TEXT NOT NULL DEFAULT '',provider TEXT NOT NULL DEFAULT '',updated_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(job_id,title_id));
  CREATE INDEX metadata_job_items_status ON metadata_job_items(job_id,status,title_id);`,
+	// Phase 5B: Title Update Manager. Checks cache the last provider
+	// answer per title; title_updates holds discovered candidates and
+	// staged downloads (provenance only: provider refs are opaque IDs,
+	// never URLs or credentials); jobs/items mirror the batch engine
+	// with one active job. Compatibility is computed on read against
+	// catalog bases, never stored. Nothing here installs or activates
+	// an update; downloads stage under /downloads only.
+	`CREATE TABLE title_update_checks(title_id TEXT PRIMARY KEY,provider TEXT NOT NULL DEFAULT '',checked_ms INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT '',error_kind TEXT NOT NULL DEFAULT '',remote_count INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE title_updates(id INTEGER PRIMARY KEY,title_id TEXT NOT NULL,media_id TEXT NOT NULL DEFAULT '',base_version INTEGER NOT NULL DEFAULT 0,tu_number INTEGER NOT NULL DEFAULT 0,raw_version INTEGER NOT NULL DEFAULT 0,provider TEXT NOT NULL,provider_ref TEXT NOT NULL,name TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,content_id TEXT NOT NULL DEFAULT '',filename TEXT NOT NULL DEFAULT '',sha256 TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'available',verification TEXT NOT NULL DEFAULT 'unverified',error_kind TEXT NOT NULL DEFAULT '',source_host TEXT NOT NULL DEFAULT '',discovered_ms INTEGER NOT NULL DEFAULT 0,downloaded_ms INTEGER NOT NULL DEFAULT 0,verified_ms INTEGER NOT NULL DEFAULT 0,UNIQUE(provider,provider_ref));
+ CREATE INDEX title_updates_title ON title_updates(title_id,status);
+ CREATE INDEX title_updates_content ON title_updates(content_id);
+ CREATE INDEX title_updates_sha ON title_updates(sha256);
+ CREATE TABLE title_update_jobs(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,status TEXT NOT NULL,total INTEGER NOT NULL DEFAULT 0,created_ms INTEGER NOT NULL,started_ms INTEGER NOT NULL DEFAULT 0,finished_ms INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '');
+ CREATE UNIQUE INDEX one_active_title_update_job ON title_update_jobs((1)) WHERE status IN ('running','paused');
+ CREATE INDEX title_update_job_history ON title_update_jobs(status,id);
+ CREATE TABLE title_update_job_items(job_id INTEGER NOT NULL,item_key TEXT NOT NULL,title_id TEXT NOT NULL DEFAULT '',update_id INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'pending',bytes_done INTEGER NOT NULL DEFAULT 0,bytes_total INTEGER NOT NULL DEFAULT 0,speed_bps INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,error_kind TEXT NOT NULL DEFAULT '',updated_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(job_id,item_key));
+ CREATE INDEX title_update_job_items_status ON title_update_job_items(job_id,status);`,
 }
 
 func (x *Index) migrate() error {

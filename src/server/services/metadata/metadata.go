@@ -255,7 +255,7 @@ type HealthReporter interface {
 	Health() Health
 }
 
-const userAgent = "GODsend-360-Enhanced/0.5 (NAS library; +https://github.com/MohamedZER0/GODsend-360-Enhanced)"
+const userAgent = "GODsend-360-Enhanced/0.6 (NAS library; +https://github.com/MohamedZER0/GODsend-360-Enhanced)"
 
 func normalizeName(s string) string {
 	var b strings.Builder

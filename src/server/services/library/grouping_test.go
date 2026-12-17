@@ -233,7 +233,7 @@ func TestMigrationV3ToV4(t *testing.T) {
 	idx := openFixture(t, data, root)
 	mustScan(t, idx, Options{})
 	// Simulate a Phase 4.1 (schema v3) catalog.
-	if _, err := idx.db.Exec(`DROP TABLE metadata_job_items; DROP TABLE metadata_jobs; DROP TABLE artwork; DROP TABLE app_settings;
+	if _, err := idx.db.Exec(`DROP TABLE title_update_job_items; DROP TABLE title_update_jobs; DROP TABLE title_updates; DROP TABLE title_update_checks; DROP TABLE metadata_job_items; DROP TABLE metadata_jobs; DROP TABLE artwork; DROP TABLE app_settings;
 	 DROP TABLE provider_config; DROP TABLE package_metadata; DROP TABLE title_metadata;
 	 PRAGMA user_version=3`); err != nil {
 		t.Fatal(err)
@@ -242,7 +242,7 @@ func TestMigrationV3ToV4(t *testing.T) {
 	idx = openFixture(t, data, root)
 	defer idx.Close()
 	var version int
-	if err := idx.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 5 {
+	if err := idx.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 6 {
 		t.Fatalf("version = %d %v", version, err)
 	}
 	if p, err := idx.Query(t.Context(), Filter{}); err != nil || p.Total != 1 {

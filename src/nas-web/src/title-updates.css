@@ -1,0 +1,276 @@
+/* Phase 5B Title Update Manager. Follows the library.css conventions and
+   the shared theme variables from style.css (dark default, light aware). */
+.tu {
+  container-type: inline-size;
+  min-width: 0;
+  font-size: 14px;
+  display: grid;
+  gap: 18px;
+}
+.tu-intro,
+.tu-meta,
+.tu-disclaimer {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.tu-disclaimer {
+  margin-top: 10px;
+}
+.tu-banner {
+  align-items: flex-start;
+}
+.tu-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  gap: 14px;
+}
+.tu-stat {
+  display: grid;
+  gap: 5px;
+  padding: 16px;
+}
+.tu-stat span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.tu-stat b {
+  font-size: clamp(20px, 1.8vw, 28px);
+  letter-spacing: -0.6px;
+  font-weight: 660;
+  overflow-wrap: anywhere;
+}
+.tu-panel {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+.tu-panel > p,
+.tu-browser > p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.tu-bar,
+.tu-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.tu-bar :is(input, select, button),
+.tu-actions :is(button, a) {
+  min-height: 38px;
+}
+.tu-bar input[type='search'] {
+  flex: 1 1 240px;
+}
+.tu-actions a {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  font-weight: 550;
+  font-size: 13px;
+}
+.tu-actions a:hover {
+  text-decoration: underline;
+}
+.tu-scroll {
+  overflow-x: auto;
+  min-width: 0;
+}
+.tu-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.tu-table th,
+.tu-table td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.tu-table th {
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.tu-table td small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 3px;
+  line-height: 1.45;
+}
+.tu-table tr.tu-expanded > td {
+  background: color-mix(in srgb, var(--soft) 45%, transparent);
+}
+.tu-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 550;
+  background: var(--soft);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.tu-badge.tu-compatible {
+  color: var(--accent);
+  background: var(--selected);
+}
+.tu-badge.tu-incompatible {
+  color: var(--danger);
+}
+.tu-badge.tu-unknown {
+  color: #edb75f;
+  background: #efae4317;
+}
+[data-theme='light'] .tu-badge.tu-unknown {
+  color: #8a5a08;
+}
+.tu-browser {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.tu-browser h4 {
+  margin: 6px 0 0;
+  font-size: 14px;
+}
+.tu-local ul,
+.tu-items,
+.tu-history,
+.tu-import-list,
+.tu-imports ul,
+.tu-confirm ul {
+  margin: 6px 0;
+  padding-left: 18px;
+  color: var(--muted);
+  line-height: 1.6;
+  font-size: 13px;
+}
+.tu-import-list,
+.tu-imports ul {
+  list-style: none;
+  padding-left: 0;
+  display: grid;
+  gap: 8px;
+}
+.tu-import-list li,
+.tu-imports li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+.tu-warn {
+  display: inline-flex;
+  gap: 6px;
+  align-items: flex-start;
+  color: #edb75f;
+  font-size: 13px;
+  line-height: 1.5;
+}
+[data-theme='light'] .tu-warn {
+  color: #8a5a08;
+}
+.tu-confirm {
+  border: 1px solid #efae4355;
+  background: #efae4317;
+  border-radius: 9px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 10px;
+}
+.tu-confirm h4 {
+  margin: 0;
+}
+.tu-confirm p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.tu-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.tu-progress {
+  height: 10px;
+  border-radius: 5px;
+  background: var(--soft);
+  overflow: hidden;
+}
+.tu-progress span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
+.tu-settings {
+  display: grid;
+  gap: 12px;
+}
+.tu-settings label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.tu-settings label.tu-check {
+  display: flex;
+  color: var(--text);
+}
+.tu-settings textarea {
+  border: 1px solid var(--line);
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 10px 13px;
+  max-width: 100%;
+  resize: vertical;
+}
+.tu-settings p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.tu-settings button {
+  justify-self: start;
+}
+.tu-dashboard {
+  margin-top: 18px;
+}
+.tu-dashboard .tu-stat {
+  padding: 10px 0;
+}
+.tu-detail {
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+}
+@container (max-width: 720px) {
+  .tu-bar > * {
+    flex: 1 1 100%;
+  }
+  .tu-table th,
+  .tu-table td {
+    padding: 8px;
+  }
+}
+@media (max-width: 720px) {
+  .tu-actions > button,
+  .tu-actions > a {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+}

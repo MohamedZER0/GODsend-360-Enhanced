@@ -192,6 +192,9 @@ type XboxUnity struct {
 	Fetcher *Fetcher
 
 	health healthState
+	// tuHealth backs off title-update requests independently so a
+	// failing TU endpoint does not block artwork and vice versa.
+	tuHealth healthState
 }
 
 func (p *XboxUnity) Name() string { return "xboxunity" }

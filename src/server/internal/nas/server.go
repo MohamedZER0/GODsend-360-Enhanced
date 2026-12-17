@@ -20,7 +20,7 @@ import (
 	"godsend/services/library"
 )
 
-const Version = "0.5.1"
+const Version = "0.6.0"
 
 type event struct {
 	At     time.Time `json:"at"`
@@ -34,6 +34,7 @@ type Server struct {
 	api          http.Handler
 	jobs         *jobs
 	batch        *library.BatchEngine
+	tu           *library.TitleUpdateEngine
 	mu           sync.Mutex
 	events       []event
 }
@@ -57,7 +58,23 @@ func decode(w http.ResponseWriter, r *http.Request, value any) bool {
 	return true
 }
 
+// Options carries optional server wiring. DownloadsDir is the title
+// update staging area; empty means /downloads. When it is absent or
+// unwritable, downloads/imports are disabled and everything else works.
+type Options struct {
+	Console      *Console
+	DownloadsDir string
+}
+
 func New(idx *library.Index, auth *Auth, origin string, assets fs.FS, console ...*Console) (*Server, error) {
+	opts := Options{DownloadsDir: "/downloads"}
+	if len(console) > 0 {
+		opts.Console = console[0]
+	}
+	return NewWithOptions(idx, auth, origin, assets, opts)
+}
+
+func NewWithOptions(idx *library.Index, auth *Auth, origin string, assets fs.FS, opts Options) (*Server, error) {
 	u, err := url.Parse(origin)
 	if err != nil || u.Hostname() == "" || u.User != nil || origin != u.Scheme+"://"+u.Host || u.Scheme != "https" && u.Scheme != "http" || (u.Scheme == "https") != auth.secure {
 		return nil, errors.New("invalid origin")
@@ -77,14 +94,24 @@ func New(idx *library.Index, auth *Auth, origin string, assets fs.FS, console ..
 	}
 	// Opt-in auto-retrieve-missing after scans (setting default off).
 	j.worker.SetScanCompleteHook(func() { batch.MaybeAutoRetrieve(context.Background()) })
-	s := &Server{auth: auth, origin: origin, host: u.Host, assets: assets, jobs: j, batch: batch}
+	downloadsDir := opts.DownloadsDir
+	if downloadsDir == "" {
+		downloadsDir = "/downloads"
+	}
+	tu, err := library.NewTitleUpdateEngine(idx, resolveTUProviders(idx),
+		library.TitleUpdateEngineOptions{DownloadsDir: downloadsDir})
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{auth: auth, origin: origin, host: u.Host, assets: assets, jobs: j, batch: batch, tu: tu}
 	mux := http.NewServeMux()
 	auth.Register(mux)
 	j.register(mux)
 	registerCatalog(mux, idx)
 	registerBatch(mux, idx, batch)
-	if len(console) > 0 {
-		console[0].register(mux, idx, j)
+	registerTitleUpdates(mux, idx, tu)
+	if opts.Console != nil {
+		opts.Console.register(mux, idx, j)
 	}
 	mux.HandleFunc("GET /api/v1/dashboard", func(w http.ResponseWriter, r *http.Request) {
 		stats, err := publicStats(r.Context(), idx)
@@ -126,7 +153,7 @@ func New(idx *library.Index, auth *Auth, origin string, assets fs.FS, console ..
 	s.api = auth.Protect(mux)
 	return s, nil
 }
-func (s *Server) Close() { s.jobs.close(); s.batch.Close() }
+func (s *Server) Close() { s.jobs.close(); s.batch.Close(); s.tu.Close() }
 
 // No client-controlled path, header, query or error text in the event stream.
 type result struct {

@@ -40,6 +40,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { Library } from './Library'
+import { TitleUpdatesPage, TitleUpdateSummaryPanel } from './TitleUpdates'
 import { ProvidersPanel } from './Providers'
 import { Xbox } from './Xbox'
 import { api, bytes, session, when, messages, type Session, type Dashboard, type Job } from './api'
@@ -55,6 +56,7 @@ const nav: [string, string, LucideIcon][] = [
   ['xbla', 'XBLA Games', Joystick],
   ['dlc', 'DLC', Puzzle],
   ['update', 'Title Updates', FileUp],
+  ['title-updates', 'Title Update Manager', RefreshCw],
   ['avatar', 'Avatar Items', Shirt],
   ['other', 'Other Content', Shapes],
   ['xbox', 'Xbox 360', Joystick],
@@ -465,6 +467,8 @@ function Workspace({ user, update }: { user: Session; update: (s: Session) => vo
             !err && <p role="status">Loading catalog…</p>
           ) : key === 'dashboard' ? (
             <Overview data={data} jobs={jobs} />
+          ) : key === 'title-updates' ? (
+            <TitleUpdatesPage />
           ) : key === 'xbox' ? (
             <Xbox key={data.lastIndexedAt} route={route} />
           ) : key === 'history' ? (
@@ -682,6 +686,7 @@ function Overview({ data, jobs }: { data: Dashboard; jobs: Job[] }) {
           </div>
         </section>
       </div>
+      <TitleUpdateSummaryPanel />
       <HistoryPanel jobs={jobs.slice(0, 4)} preview />
     </>
   )
