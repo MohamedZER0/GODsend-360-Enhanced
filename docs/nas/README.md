@@ -10,7 +10,7 @@ The Linux service embeds its own React client. It opens the local SQLite invento
 
 ## Build and test
 
-Use Go 1.26, Node 24 and a local Chromium executable on Linux. Rebuild the client before compiling the executable whenever frontend sources change. The server embeds the output at compile time.
+Use Go 1.26.12 or newer, Node 24 and a local Chromium executable on Linux. Rebuild the client before compiling the executable whenever frontend sources change. The server embeds the output at compile time.
 
 ```bash
 mkdir -p dist

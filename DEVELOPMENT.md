@@ -95,7 +95,7 @@ The first milestone is **offline inventory**. The scanner runs independently of 
 
 ## Try the scanner
 
-From the repository root with Go 1.26 or newer, run against a disposable synthetic directory. Keep paths and output private. The example uses an empty ISO placeholder to exercise discovery.
+From the repository root with Go 1.26.12 or newer, run against a disposable synthetic directory. Keep paths and output private. The example uses an empty ISO placeholder to exercise discovery.
 
 ```sh
 cd src/server

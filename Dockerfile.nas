@@ -9,7 +9,7 @@ RUN npm run build && npm prune --omit=dev --ignore-scripts --offline --no-audit 
       echo "$dep" && cat "$dep/LICENSE" || exit 1; \
     done > /web-notices
 
-FROM golang:1.26-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS server
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS server
 WORKDIR /src/server
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
 COPY src/server/ ./
