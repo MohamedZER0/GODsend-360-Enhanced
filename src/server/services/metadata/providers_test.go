@@ -281,7 +281,8 @@ func TestXboxCDNLookupMocked(t *testing.T) {
 	defer server.Close()
 	fetcher := testFetcher(server)
 	fetcher.AllowedHosts = append(fetcher.AllowedHosts, "*.xbox.com", "*.xboxlive.com")
-	provider := &XboxCDN{BaseURL: server.URL, Fetcher: fetcher}
+	// Legacy HTTP artwork opted in: direct cover plus catalog assets.
+	provider := &XboxCDN{BaseURL: server.URL, Fetcher: fetcher, AllowLegacyHTTPArtwork: true}
 	result, err := provider.Lookup(t.Context(), Query{TitleID: "415608C3"})
 	if err != nil {
 		t.Fatal(err)
@@ -329,7 +330,8 @@ func TestXboxCDNPartialBackoffAndNotFound(t *testing.T) {
 	defer server.Close()
 	now := time.Now()
 	provider := &XboxCDN{BaseURL: server.URL, Fetcher: testFetcher(server),
-		now: func() time.Time { return now }}
+		AllowLegacyHTTPArtwork: true,
+		now:                    func() time.Time { return now }}
 
 	// Catalog down: direct cover still returned, marked partial.
 	result, err := provider.Lookup(t.Context(), Query{TitleID: "415608C3"})
@@ -365,12 +367,106 @@ func TestXboxCDNPartialBackoffAndNotFound(t *testing.T) {
 }
 
 func TestXboxCDNFetchArtworkHTTPHostRestriction(t *testing.T) {
-	// download.xbox.com has no TLS; plain HTTP is allowed for that exact
-	// host only, with credentials stripped and public-IP pinning intact.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" {
-			t.Errorf("authorization sent to plain-HTTP legacy host")
+	// download.xbox.com has no TLS; with the operator opt-in on, plain
+	// HTTP is allowed for that exact host only, with credentials
+	// stripped and public-IP pinning intact.
+	var hits atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/content/images/x/1033/boxartlg.jpg", func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Errorf("credentials sent to plain-HTTP legacy host")
 		}
+		_, _ = w.Write(testJPEG)
+	})
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		// Redirect revalidation must refuse plain HTTP to another host.
+		http.Redirect(w, r, "http://assets.xbox.com/bg.jpg", http.StatusFound)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	serverURL, _ := url.Parse(server.URL)
+	fetcher := &Fetcher{
+		AllowedHosts: []string{"*.xbox.com", "*.xboxlive.com"},
+		// Even a broader caller-supplied list is narrowed to the exact
+		// legacy host by the provider.
+		AllowHTTPHosts: []string{"download.xbox.com", "assets.xbox.com"},
+		LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
+		},
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, serverURL.Host)
+		},
+	}
+	provider := &XboxCDN{Fetcher: fetcher, AllowLegacyHTTPArtwork: true}
+	if got := provider.fetcher().AllowHTTPHosts; len(got) != 1 || got[0] != LegacyHTTPArtworkHost {
+		t.Fatalf("effective AllowHTTPHosts = %v, want exact legacy host only", got)
+	}
+	body, err := provider.FetchArtwork(t.Context(), ArtworkCandidate{
+		Kind: "cover", URL: "http://download.xbox.com/content/images/x/1033/boxartlg.jpg"})
+	if err != nil || len(body) == 0 {
+		t.Fatalf("fetch = %v %v", body, err)
+	}
+	// Credentials attached by a caller are stripped before plain HTTP.
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer synthetic")
+	headers.Set("Cookie", "session=synthetic")
+	if _, _, err := provider.fetcher().Fetch(t.Context(),
+		"http://download.xbox.com/content/images/x/1033/boxartlg.jpg", headers, maxImageBytes); err != nil {
+		t.Fatalf("fetch with credentials attached = %v", err)
+	}
+	// A redirect from the legacy host to plain HTTP elsewhere is refused
+	// at revalidation, before any second request is dialed.
+	before := hits.Load()
+	if _, err := provider.FetchArtwork(t.Context(), ArtworkCandidate{
+		Kind: "cover", URL: "http://download.xbox.com/redirect"}); KindOf(err) != KindUntrusted {
+		t.Errorf("redirect fetch err = %v, want untrusted", err)
+	}
+	if hits.Load() != before+1 {
+		t.Errorf("redirect target was contacted: hits %d -> %d", before, hits.Load())
+	}
+	// HTTP on any other Xbox host, non-Xbox hosts, and the legacy host
+	// on a non-default port are refused.
+	for _, raw := range []string{
+		"http://assets.xbox.com/bg.jpg",
+		"http://catalog.xboxlive.com/Catalog/Product/CoverArt/415608C3/en-US/1",
+		"http://download.xbox.com:8080/content/images/x/1033/boxartlg.jpg",
+		"https://evil.example/cover.jpg",
+	} {
+		if _, err := provider.FetchArtwork(t.Context(), ArtworkCandidate{Kind: "cover", URL: raw}); KindOf(err) != KindUntrusted {
+			t.Errorf("FetchArtwork(%s) err = %v, want untrusted", raw, err)
+		}
+	}
+}
+
+func TestXboxCDNLegacyHTTPArtworkDisabledByDefault(t *testing.T) {
+	// Zero value: opt-in off. The default fetcher must not HTTP-allow
+	// any host, and health must say artwork is not fetched.
+	provider := &XboxCDN{}
+	if provider.AllowLegacyHTTPArtwork {
+		t.Fatal("legacy HTTP artwork must default off")
+	}
+	if got := provider.fetcher().AllowHTTPHosts; len(got) != 0 {
+		t.Fatalf("default AllowHTTPHosts = %v, want none", got)
+	}
+	if detail := provider.Health().Detail; !strings.Contains(detail, "legacy HTTP artwork disabled") {
+		t.Fatalf("health detail = %q", detail)
+	}
+	enabled := &XboxCDN{AllowLegacyHTTPArtwork: true}
+	if got := enabled.fetcher().AllowHTTPHosts; len(got) != 1 || got[0] != LegacyHTTPArtworkHost {
+		t.Fatalf("enabled AllowHTTPHosts = %v", got)
+	}
+	if detail := enabled.Health().Detail; !strings.Contains(detail, "legacy HTTP artwork enabled for download.xbox.com only") {
+		t.Fatalf("enabled health detail = %q", detail)
+	}
+
+	// Blocked direct cover: typed KindDisabled error naming the setting,
+	// and no network contact even if the injected fetcher would allow it.
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		_, _ = w.Write(testJPEG)
 	}))
 	defer server.Close()
@@ -386,21 +482,82 @@ func TestXboxCDNFetchArtworkHTTPHostRestriction(t *testing.T) {
 			return d.DialContext(ctx, network, serverURL.Host)
 		},
 	}
-	provider := &XboxCDN{Fetcher: fetcher}
-	body, err := provider.FetchArtwork(t.Context(), ArtworkCandidate{
-		Kind: "cover", URL: "http://download.xbox.com/content/images/x/1033/boxartlg.jpg"})
-	if err != nil || len(body) == 0 {
-		t.Fatalf("fetch = %v %v", body, err)
+	blocked := &XboxCDN{Fetcher: fetcher}
+	if got := blocked.fetcher().AllowHTTPHosts; len(got) != 0 {
+		t.Fatalf("disabled AllowHTTPHosts = %v, want stripped", got)
 	}
-	// HTTP on any other Xbox host, and non-Xbox hosts, are refused.
-	for _, raw := range []string{
-		"http://assets.xbox.com/bg.jpg",
-		"http://catalog.xboxlive.com/Catalog/Product/CoverArt/415608C3/en-US/1",
-		"https://evil.example/cover.jpg",
-	} {
-		if _, err := provider.FetchArtwork(t.Context(), ArtworkCandidate{Kind: "cover", URL: raw}); KindOf(err) != KindUntrusted {
-			t.Errorf("FetchArtwork(%s) err = %v, want untrusted", raw, err)
-		}
+	_, err := blocked.FetchArtwork(t.Context(), ArtworkCandidate{
+		Kind: "cover", URL: "http://download.xbox.com/content/images/x/1033/boxartlg.jpg"})
+	if KindOf(err) != KindDisabled || !errors.Is(err, ErrDisabled) {
+		t.Fatalf("blocked fetch err = %v, want typed disabled", err)
+	}
+	if !strings.Contains(err.Error(), "Allow legacy HTTP artwork") {
+		t.Fatalf("blocked fetch error must name the setting: %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("blocked fetch contacted the network %d times", hits.Load())
+	}
+	// Wrong-host HTTP stays untrusted, not "disabled".
+	if _, err := blocked.FetchArtwork(t.Context(), ArtworkCandidate{
+		Kind: "cover", URL: "http://assets.xbox.com/bg.jpg"}); KindOf(err) != KindUntrusted {
+		t.Errorf("wrong-host fetch err = %v, want untrusted", err)
+	}
+}
+
+func TestXboxCDNLookupLegacyHTTPArtworkDisabled(t *testing.T) {
+	// Catalog metadata (HTTPS in production; loopback mock here) still
+	// flows with the opt-in off; HTTP artwork candidates and the direct
+	// cover are dropped with an explicit warning, HTTPS artwork is kept.
+	feed := strings.Replace(xboxCDNFeedFixture("415608C3", "Example Game"), "</live:images>",
+		`<live:image><live:relationshipType>25</live:relationshipType>`+
+			`<live:fileUrl>https://images.xbox.com/bg-https.jpg</live:fileUrl></live:image></live:images>`, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/Catalog/Catalog.asmx/Query", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		fmt.Fprint(w, feed)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	fetcher := testFetcher(server)
+	fetcher.AllowedHosts = append(fetcher.AllowedHosts, "*.xbox.com", "*.xboxlive.com")
+	provider := &XboxCDN{BaseURL: server.URL, Fetcher: fetcher}
+	result, err := provider.Lookup(t.Context(), Query{TitleID: "415608C3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.CanonicalTitle != "Example Game" || !result.Partial {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(result.Artwork) != 1 || result.Artwork[0].URL != "https://images.xbox.com/bg-https.jpg" {
+		t.Fatalf("artwork = %+v, want only the HTTPS candidate", result.Artwork)
+	}
+	found := false
+	for _, warning := range result.Warnings {
+		found = found || warning == WarnLegacyHTTPArtworkDisabled
+	}
+	if !found {
+		t.Fatalf("warnings = %v, want %s", result.Warnings, WarnLegacyHTTPArtworkDisabled)
+	}
+	// Connection test is catalog-only and must not fail for the opt-in.
+	if err := provider.Test(t.Context()); err != nil {
+		t.Fatalf("test with legacy HTTP disabled = %v", err)
+	}
+
+	// Catalog down + opt-in off: partial result with no artwork and both
+	// warnings, never a silent empty success.
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+	}))
+	defer down.Close()
+	provider = &XboxCDN{BaseURL: down.URL, Fetcher: testFetcher(down)}
+	result, err = provider.Lookup(t.Context(), Query{TitleID: "415608C3"})
+	if err != nil || !result.Partial || len(result.Artwork) != 0 {
+		t.Fatalf("catalog-down result = %+v err=%v", result, err)
+	}
+	joined := strings.Join(result.Warnings, ",")
+	if !strings.Contains(joined, WarnCatalogFailed) ||
+		!strings.Contains(joined, WarnLegacyHTTPArtworkDisabled) {
+		t.Fatalf("warnings = %v", result.Warnings)
 	}
 }
 

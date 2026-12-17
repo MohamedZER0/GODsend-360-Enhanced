@@ -21,15 +21,23 @@ against live endpoints on 2026-12-17 with Title IDs 5345080E, 415608C3 and
   Direct cover retrieval is independent of the catalog request; missing
   titles, unavailable service, malformed responses and network failures are
   distinguished; failure backoff (1m-30m) and provider health reporting mark
-  the provider as legacy. Plain HTTP is permitted for the exact
-  `download.xbox.com` host only, with host allowlist, public-IP pinning,
-  credential stripping and bounded JPEG/PNG re-encoding in the cache.
+  the provider as legacy. Plain-HTTP artwork is a separate operator opt-in,
+  "Allow legacy HTTP artwork" (`allowLegacyHttpArtwork`, persisted per
+  provider, off by default): with it off, Xbox CDN returns HTTPS catalog
+  metadata only, HTTP artwork candidates are dropped with a
+  `legacy_http_artwork_disabled` warning and a blocked cover fetch reports a
+  typed `provider_disabled` error naming the setting. With it on, plain HTTP
+  is permitted for the exact `download.xbox.com` host only, with host
+  allowlist, public-IP pinning, default-port rule, redirect revalidation,
+  no credentials over HTTP, and bounded JPEG/PNG re-encoding in the cache.
+  Existing Xbox CDN users must enable the opt-in to keep fetching covers.
 - **RomM** covers not cached: search is now restricted to the resolved
   Xbox 360 platform, local `path_cover_large`/`path_cover_small` artwork is
   fetched authenticated (subpath-aware, login-page responses detected),
-  WebP covers fall back to their PNG/JPEG sibling (WebP decoding is not yet
-  supported: `golang.org/x/image` is not vendored; a WebP-only cover reports
-  `unsupported_media` rather than silent success), and an explicit opt-in
+  WebP covers (lossy/lossless/alpha stills, via `golang.org/x/image/webp`)
+  are decoded and re-encoded to JPEG/PNG in the cache; only
+  animated/malformed WebP falls back to its PNG/JPEG sibling, then reports
+  `unsupported_media` rather than silent success. An explicit opt-in
   external-artwork fallback may fetch the third-party URL RomM reports,
   never with RomM credentials. Metadata-only outcomes are partial, never
   complete success.
@@ -69,7 +77,7 @@ import, placeholder fallback) are **disabled by default** and only run on
 explicit per-title refresh or connection test. Provider traffic uses
 per-provider host allowlists, validated DNS destinations, redirect
 revalidation and credential stripping across hosts. Downloaded artwork is
-validated and re-encoded (JPEG/PNG only), cached content-addressed under
+validated and re-encoded (JPEG/PNG/WebP input, stored as JPEG/PNG), cached content-addressed under
 `/data/library-index/artwork` with a configurable size limit, and served
 locally to authenticated browsers; browsers never contact providers.
 Provider secrets are stored only in the private catalog, sent only as

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/image/webp"
 )
 
 // ---- RomM ----------------------------------------------------------------
@@ -46,10 +48,12 @@ import (
 //     ArtworkCandidate.External.
 //   - Covers are stored as PNG/JPEG with generated WebP siblings (the
 //     RomM frontend rewrites .png -> .webp when the browser supports
-//     it). If a cover nevertheless arrives as WebP, FetchArtwork tries
-//     the .png/.jpg sibling on the same host; the artwork cache only
-//     stores JPEG/PNG and this package has no WebP decoder (see
-//     ErrUnsupportedMedia).
+//     it). A WebP cover is returned as-is when it decodes (lossy,
+//     lossless or alpha-bearing still, via golang.org/x/image/webp) and
+//     the artwork cache re-encodes it to JPEG/PNG. Only a WebP the
+//     decoder cannot handle (animated or malformed) falls back to the
+//     .png/.jpg sibling on the same host, and only then reports
+//     ErrUnsupportedMedia.
 
 type RomM struct {
 	BaseURL  string
@@ -506,9 +510,12 @@ func (p *RomM) FetchArtwork(ctx context.Context, c ArtworkCandidate) ([]byte, er
 		return nil, providerError(p.Name(), "artwork", KindAuth, "RomM returned a login page for artwork")
 	}
 	if isWebP(body) {
-		// RomM keeps PNG/JPEG originals next to generated WebP
-		// siblings; try those before giving up, since the artwork
-		// cache cannot decode WebP.
+		if decodableWebP(body) {
+			// The cache re-encodes WebP to JPEG/PNG on store.
+			return body, nil
+		}
+		// Animated/malformed WebP: RomM keeps PNG/JPEG originals next
+		// to generated WebP siblings; try those before giving up.
 		for _, ext := range []string{".png", ".jpg"} {
 			sibling := swapExtension(resolved, ext)
 			if sibling == "" || sibling == resolved {
@@ -520,19 +527,43 @@ func (p *RomM) FetchArtwork(ctx context.Context, c ArtworkCandidate) ([]byte, er
 			}
 		}
 		return nil, providerError(p.Name(), "artwork", KindUnsupportedMedia,
-			"RomM cover is WebP and no PNG/JPEG sibling exists")
+			"RomM cover is WebP the cache cannot decode and no PNG/JPEG sibling exists")
 	}
 	return p.checkArtworkBytes(body)
 }
 
 func (p *RomM) checkArtworkBytes(body []byte) ([]byte, error) {
 	if isWebP(body) {
-		return nil, providerError(p.Name(), "artwork", KindUnsupportedMedia, "artwork is WebP, which the cache cannot store")
+		if decodableWebP(body) {
+			return body, nil
+		}
+		return nil, providerError(p.Name(), "artwork", KindUnsupportedMedia, "artwork is WebP the cache cannot decode")
 	}
 	if !isJPEGOrPNG(body) {
-		return nil, providerError(p.Name(), "artwork", KindUnsupportedMedia, "artwork is not JPEG or PNG")
+		return nil, providerError(p.Name(), "artwork", KindUnsupportedMedia, "artwork is not JPEG, PNG or WebP")
 	}
 	return body, nil
+}
+
+// decodableWebP reports whether body is a WebP still the artwork cache
+// can store. Magic bytes alone cannot distinguish lossy/lossless/alpha
+// stills (supported by golang.org/x/image/webp) from animated or
+// malformed WebP (rejected by the decoder), so this probes with a real
+// decode. Header dimensions are bounded before decoding, mirroring
+// library.ValidateArtworkImage (8..4096 per side, at most 16 Mpx; the
+// byte bound is the Fetcher's maxImageBytes), so the probe cannot force
+// an oversized allocation and an out-of-bounds cover still gets the
+// PNG/JPEG sibling fallback instead of failing later at store time.
+// Keep these bounds in sync with the artwork cache.
+func decodableWebP(body []byte) bool {
+	cfg, err := webp.DecodeConfig(bytes.NewReader(body))
+	if err != nil || cfg.Width < 8 || cfg.Height < 8 ||
+		cfg.Width > 4096 || cfg.Height > 4096 ||
+		int64(cfg.Width)*int64(cfg.Height) > 16<<20 {
+		return false
+	}
+	_, err = webp.Decode(bytes.NewReader(body))
+	return err == nil
 }
 
 func swapExtension(rawURL, ext string) string {

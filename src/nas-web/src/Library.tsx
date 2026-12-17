@@ -437,7 +437,7 @@ function Detail({ item, close, revision }: { item: Package; close: () => void; r
             Import cover
             <input
               type="file"
-              accept="image/png,image/jpeg"
+              accept="image/png,image/jpeg,image/webp"
               disabled={busy}
               onChange={(e) => {
                 const file = e.currentTarget.files?.[0]

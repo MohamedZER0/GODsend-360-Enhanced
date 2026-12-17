@@ -152,6 +152,11 @@ func buildProvider(cfg library.ProviderConfig) (metadata.Provider, error) {
 	if cfg.Name == "romm" {
 		key = fmt.Sprintf("romm|%s|%s|%t", cfg.BaseURL, cfg.Username, cfg.AllowExternalArtwork)
 	}
+	if cfg.Name == "xbox-cdn" {
+		// The legacy-HTTP opt-in is part of the instance identity so
+		// toggling it takes effect immediately.
+		key = fmt.Sprintf("xbox-cdn|%t", cfg.AllowLegacyHTTPArtwork)
+	}
 	providerCache.Lock()
 	defer providerCache.Unlock()
 	if existing, ok := providerCache.byKey[key]; ok {
@@ -165,7 +170,7 @@ func buildProvider(cfg library.ProviderConfig) (metadata.Provider, error) {
 	case "xboxunity":
 		provider = &metadata.XboxUnity{}
 	case "xbox-cdn":
-		provider = &metadata.XboxCDN{}
+		provider = &metadata.XboxCDN{AllowLegacyHTTPArtwork: cfg.AllowLegacyHTTPArtwork}
 	case "romm":
 		provider = &metadata.RomM{BaseURL: cfg.BaseURL, Username: cfg.Username, Secret: cfg.Secret,
 			AllowExternalArtwork: cfg.AllowExternalArtwork}
@@ -197,6 +202,9 @@ func providerHealth(cfg library.ProviderConfig) *providerHealthDTO {
 
 func providerErrorCode(err error) string {
 	// Prefer the provider package's own sanitized kind when it has one.
+	// KindDisabled covers both a disabled provider and the Xbox CDN
+	// legacy-HTTP artwork opt-in being off (the refresh result also
+	// carries the legacy_http_artwork_disabled warning in that case).
 	switch kind := string(metadata.KindOf(err)); kind {
 	case "not_found", "provider_unavailable", "malformed_response",
 		"untrusted_destination", "provider_disabled", "auth_failed",
@@ -601,19 +609,23 @@ func registerLibraryTools(mux *http.ServeMux, idx *library.Index) {
 }
 
 type providerDTO struct {
-	Name                 string             `json:"name"`
-	Enabled              bool               `json:"enabled"`
-	BaseURL              string             `json:"baseUrl"`
-	Username             string             `json:"username"`
-	HasSecret            bool               `json:"hasSecret"`
-	AllowExternalArtwork bool               `json:"allowExternalArtwork"`
-	Health               *providerHealthDTO `json:"health,omitempty"`
+	Name                 string `json:"name"`
+	Enabled              bool   `json:"enabled"`
+	BaseURL              string `json:"baseUrl"`
+	Username             string `json:"username"`
+	HasSecret            bool   `json:"hasSecret"`
+	AllowExternalArtwork bool   `json:"allowExternalArtwork"`
+	// AllowLegacyHTTPArtwork is the Xbox CDN plain-HTTP artwork opt-in
+	// (exact host download.xbox.com only; default off). Not a secret.
+	AllowLegacyHTTPArtwork bool               `json:"allowLegacyHttpArtwork"`
+	Health                 *providerHealthDTO `json:"health,omitempty"`
 }
 
 func toProviderDTO(c library.ProviderConfig) providerDTO {
 	return providerDTO{Name: c.Name, Enabled: c.Enabled, BaseURL: c.BaseURL,
 		Username: c.Username, HasSecret: c.Secret != "",
-		AllowExternalArtwork: c.AllowExternalArtwork, Health: providerHealth(c)}
+		AllowExternalArtwork:   c.AllowExternalArtwork,
+		AllowLegacyHTTPArtwork: c.AllowLegacyHTTPArtwork, Health: providerHealth(c)}
 }
 
 func registerProviders(mux *http.ServeMux, idx *library.Index) {
@@ -670,12 +682,13 @@ func registerProviders(mux *http.ServeMux, idx *library.Index) {
 			return
 		}
 		var body struct {
-			Enabled              bool   `json:"enabled"`
-			BaseURL              string `json:"baseUrl"`
-			Username             string `json:"username"`
-			Secret               string `json:"secret"`
-			ClearSecret          bool   `json:"clearSecret"`
-			AllowExternalArtwork bool   `json:"allowExternalArtwork"`
+			Enabled                bool   `json:"enabled"`
+			BaseURL                string `json:"baseUrl"`
+			Username               string `json:"username"`
+			Secret                 string `json:"secret"`
+			ClearSecret            bool   `json:"clearSecret"`
+			AllowExternalArtwork   bool   `json:"allowExternalArtwork"`
+			AllowLegacyHTTPArtwork bool   `json:"allowLegacyHttpArtwork"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -714,7 +727,8 @@ func registerProviders(mux *http.ServeMux, idx *library.Index) {
 		cfg := library.ProviderConfig{
 			Name: name, Enabled: body.Enabled, BaseURL: body.BaseURL,
 			Username: body.Username, Secret: secret,
-			AllowExternalArtwork: body.AllowExternalArtwork && name == "romm",
+			AllowExternalArtwork:   body.AllowExternalArtwork && name == "romm",
+			AllowLegacyHTTPArtwork: body.AllowLegacyHTTPArtwork && name == "xbox-cdn",
 		}
 		if err := idx.SetProviderConfig(r.Context(), cfg); err != nil {
 			fail(w, 400, "invalid_provider_config")

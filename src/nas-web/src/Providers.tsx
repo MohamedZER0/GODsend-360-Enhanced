@@ -21,6 +21,7 @@ type Provider = {
   username: string
   hasSecret: boolean
   allowExternalArtwork?: boolean
+  allowLegacyHttpArtwork?: boolean
   health?: string | { status?: string; detail?: string; legacy?: boolean }
   healthMessage?: string
   // Tolerated aliases if the backend reports status/message instead.
@@ -51,7 +52,7 @@ const labels: Record<string, { title: string; blurb: string }> = {
   },
   'xbox-cdn': {
     title: 'Xbox CDN',
-    blurb: 'Legacy Xbox catalog (frozen; direct CoverArt service discontinued). Cover/background/banner/icon by Title ID where the frozen catalog still has them.',
+    blurb: 'Legacy Xbox catalog (frozen; direct CoverArt service discontinued). Metadata by Title ID over HTTPS where the frozen catalog still has it. Its artwork is only served over plain HTTP, so covers need the legacy HTTP opt-in below.',
   },
 }
 const title = (name: string) => labels[name]?.title || name
@@ -143,6 +144,7 @@ export function ProvidersPanel() {
         secret: String(f.get('secret') || ''),
         clearSecret: f.get('clearSecret') === 'on',
         allowExternalArtwork: f.get('allowExternalArtwork') === 'on',
+        allowLegacyHttpArtwork: f.get('allowLegacyHttpArtwork') === 'on',
       })
       return title(provider.name) + ' settings saved.'
     })
@@ -228,6 +230,35 @@ export function ProvidersPanel() {
                       Allow external artwork fallback when RomM has no local cover (fetches the
                       third-party URL RomM reports, without RomM credentials)
                     </label>
+                  </>
+                )}
+                {provider.name === 'xbox-cdn' && (
+                  <>
+                    <label>
+                      <input
+                        type="checkbox"
+                        name="allowLegacyHttpArtwork"
+                        defaultChecked={!!provider.allowLegacyHttpArtwork}
+                      />{' '}
+                      Allow legacy HTTP artwork (legacy, off by default)
+                    </label>
+                    <p>
+                      Xbox CDN artwork is only served over unencrypted HTTP from{' '}
+                      <code>download.xbox.com</code>; that host offers no HTTPS. With this off,
+                      Xbox CDN provides catalog metadata over HTTPS only and no artwork is
+                      fetched. With it on, artwork is fetched over plain HTTP from that exact
+                      host only: no credentials are sent, redirects are revalidated, and images
+                      are size-bounded, validated and re-encoded before caching. The transfer
+                      itself is still unencrypted, so only enable it if you accept that legacy
+                      limitation.
+                    </p>
+                    {healthy(provider) &&
+                      typeof provider.health === 'object' &&
+                      provider.health?.detail && (
+                        <p role="status" className="provider-health-note">
+                          {provider.health.detail}
+                        </p>
+                      )}
                   </>
                 )}
                 <div className="lib-art-actions">

@@ -440,10 +440,14 @@ func (p *XboxUnity) FetchArtwork(ctx context.Context, c ArtworkCandidate) ([]byt
 //     answers with plain HTTP (no TLS). The paths are predictable:
 //     /content/images/66acd000-77fe-1000-9115-d802<titleid-lower>/<lcid>/
 //     boxartlg.jpg, which gives a direct cover candidate independent of
-//     the catalog query. HTTP is therefore allowed for that exact host
-//     only (Fetcher.AllowHTTPHosts); no credentials exist to leak, the
-//     host allowlist and public-address pinning still apply, and the
-//     artwork cache re-encodes bounded JPEG/PNG before storage.
+//     the catalog query. Plain HTTP is an explicit operator opt-in
+//     (AllowLegacyHTTPArtwork, off by default): only then is HTTP allowed,
+//     and only for that exact host (Fetcher.AllowHTTPHosts). Catalog and
+//     metadata queries stay on HTTPS either way. No credentials exist to
+//     leak and none are ever sent over HTTP; the host allowlist,
+//     public-address pinning, default-port rule and redirect
+//     revalidation still apply, and the artwork cache re-encodes bounded
+//     JPEG/PNG before storage.
 //   - The old direct CoverArt endpoint
 //     (catalog.xboxlive.com/Catalog/Product/CoverArt/<ID>/<locale>/1)
 //     is discontinued: 404 text/html for every title/locale/size
@@ -451,10 +455,35 @@ func (p *XboxUnity) FetchArtwork(ctx context.Context, c ArtworkCandidate) ([]byt
 
 const xboxCDNLegacyDetail = "legacy Xbox 360 catalog (frozen 2024); CoverArt endpoint discontinued, artwork served over HTTP from download.xbox.com"
 
+// LegacyHTTPArtworkHost is the only host plain-HTTP artwork may ever be
+// fetched from, and only when the operator opted in.
+const LegacyHTTPArtworkHost = "download.xbox.com"
+
+// WarnLegacyHTTPArtworkDisabled is the Result warning code used when
+// plain-HTTP artwork candidates were dropped because the operator has
+// not enabled AllowLegacyHTTPArtwork. Stable and safe to surface.
+const WarnLegacyHTTPArtworkDisabled = "legacy_http_artwork_disabled"
+
+// legacyHTTPArtworkDisabledDetail is the sanitized detail carried by the
+// typed (KindDisabled) error FetchArtwork returns for a blocked legacy
+// HTTP cover, so the block is explicit rather than silent.
+const legacyHTTPArtworkDisabledDetail = "legacy HTTP artwork is disabled; enable \"Allow legacy HTTP artwork\" in the Xbox CDN provider settings to fetch artwork over plain HTTP from download.xbox.com (catalog metadata uses HTTPS either way)"
+
 type XboxCDN struct {
 	Locale  string // default en-US
 	BaseURL string // test seam for the catalog host
 	Fetcher *Fetcher
+	// AllowLegacyHTTPArtwork is an explicit operator opt-in, off by
+	// default. When false, no artwork is fetched over plain HTTP: the
+	// HTTPS catalog/metadata path still runs, HTTP artwork candidates
+	// are dropped with WarnLegacyHTTPArtworkDisabled, and FetchArtwork
+	// for an HTTP candidate fails with a typed KindDisabled error.
+	// When true, plain HTTP is permitted only to the exact host
+	// download.xbox.com under the Fetcher restrictions (host allowlist,
+	// public-address pinning, default port, redirect revalidation,
+	// bounded size), never with credentials, and the artwork cache
+	// still validates and re-encodes JPEG/PNG downstream.
+	AllowLegacyHTTPArtwork bool
 
 	health healthState
 	now    func() time.Time // test seam
@@ -463,7 +492,13 @@ type XboxCDN struct {
 func (p *XboxCDN) Name() string { return "xbox-cdn" }
 
 func (p *XboxCDN) Health() Health {
-	return p.health.snapshot(true, xboxCDNLegacyDetail)
+	detail := xboxCDNLegacyDetail
+	if p.AllowLegacyHTTPArtwork {
+		detail += "; legacy HTTP artwork enabled for download.xbox.com only"
+	} else {
+		detail += "; legacy HTTP artwork disabled, so artwork from download.xbox.com is not fetched until \"Allow legacy HTTP artwork\" is enabled (catalog metadata still uses HTTPS)"
+	}
+	return p.health.snapshot(true, detail)
 }
 
 func (p *XboxCDN) clock() time.Time {
@@ -513,14 +548,39 @@ func (p *XboxCDN) lcid() string {
 	}
 }
 
+// fetcher returns the effective Fetcher. The operator opt-in is enforced
+// here as well as at candidate/fetch time, so redirects cannot smuggle
+// plain HTTP past the setting: with the opt-in off, no host is HTTP-
+// allowed via AllowHTTPHosts; with it on, exactly download.xbox.com is,
+// whatever a caller-supplied Fetcher listed. (Fetcher.AllowHTTP remains
+// the LAN/test seam; candidate gating in Lookup/FetchArtwork still
+// applies.) The caller's Fetcher is never mutated.
 func (p *XboxCDN) fetcher() *Fetcher {
-	if p.Fetcher != nil {
-		return p.Fetcher
+	base := p.Fetcher
+	if base == nil {
+		base = &Fetcher{AllowedHosts: []string{"*.xboxlive.com", "*.xbox.com"}}
 	}
-	return &Fetcher{
-		AllowedHosts:   []string{"*.xboxlive.com", "*.xbox.com"},
-		AllowHTTPHosts: []string{"download.xbox.com"},
+	effective := *base
+	if p.AllowLegacyHTTPArtwork {
+		if !effective.AllowHTTP {
+			effective.AllowHTTPHosts = []string{LegacyHTTPArtworkHost}
+		}
+	} else {
+		effective.AllowHTTPHosts = nil
 	}
+	return &effective
+}
+
+// legacyHTTPBlocked reports whether an artwork URL is plain HTTP that the
+// operator has not opted in to. trustedAssetURL only ever lets HTTP
+// through for download.xbox.com (or loopback test seams), so any HTTP
+// candidate reaching this check is legacy artwork.
+func (p *XboxCDN) legacyHTTPBlocked(raw string) bool {
+	if p.AllowLegacyHTTPArtwork {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "http"
 }
 
 func (p *XboxCDN) catalogBase() string {
@@ -538,7 +598,7 @@ func (p *XboxCDN) directCoverURL(titleID string) string {
 	if p.BaseURL != "" {
 		return strings.TrimSuffix(p.BaseURL, "/") + path
 	}
-	return "http://download.xbox.com" + path
+	return "http://" + LegacyHTTPArtworkHost + path
 }
 
 // trustedAssetURL validates a catalog artwork URL: HTTPS on an allowlisted
@@ -557,7 +617,9 @@ func (p *XboxCDN) trustedAssetURL(raw string) string {
 	case "https":
 	case "http":
 		// Only the TLS-less legacy asset host (and loopback mocks).
-		if !strings.EqualFold(u.Hostname(), "download.xbox.com") && !isLoopbackHost(u.Hostname()) {
+		// Whether that HTTP candidate may actually be used is the
+		// AllowLegacyHTTPArtwork opt-in, checked by the callers.
+		if !strings.EqualFold(u.Hostname(), LegacyHTTPArtworkHost) && !isLoopbackHost(u.Hostname()) {
 			return ""
 		}
 	default:
@@ -678,6 +740,12 @@ func (p *XboxCDN) queryCatalog(ctx context.Context, titleID string) (Result, err
 		if kind == "" || assetURL == "" || seen[kind+"\x00"+assetURL] {
 			continue
 		}
+		if p.legacyHTTPBlocked(assetURL) {
+			// Plain-HTTP artwork without the operator opt-in: drop the
+			// candidate but say so; HTTPS metadata/artwork still count.
+			result.warn(WarnLegacyHTTPArtworkDisabled)
+			continue
+		}
 		seen[kind+"\x00"+assetURL] = true
 		assets = append(assets, asset{kind, assetURL, strings.Contains(assetURL, "boxartlg")})
 	}
@@ -700,12 +768,23 @@ func (p *XboxCDN) Lookup(ctx context.Context, q Query) (Result, error) {
 	}
 	titleID := strings.ToUpper(q.TitleID)
 	// The direct cover candidate is independent of the catalog query:
-	// it leads the artwork list and survives catalog failures.
+	// it leads the artwork list and survives catalog failures. It is
+	// plain HTTP in production, so without the legacy-HTTP opt-in it is
+	// withheld (with a warning) and only catalog metadata/HTTPS artwork
+	// can be returned.
 	direct := ArtworkCandidate{Kind: "cover", URL: p.directCoverURL(titleID), ProviderRef: titleID}
+	directBlocked := p.legacyHTTPBlocked(direct.URL)
+	directArtwork := []ArtworkCandidate{}
+	if !directBlocked {
+		directArtwork = append(directArtwork, direct)
+	}
 
 	if p.health.inBackoff(p.clock()) {
-		result := Result{ProviderRef: titleID, Artwork: []ArtworkCandidate{direct}}
+		result := Result{ProviderRef: titleID, Artwork: directArtwork}
 		result.warn(WarnCatalogBackoff)
+		if directBlocked {
+			result.warn(WarnLegacyHTTPArtworkDisabled)
+		}
 		return result, nil
 	}
 	result, err := p.queryCatalog(ctx, titleID)
@@ -716,18 +795,28 @@ func (p *XboxCDN) Lookup(ctx context.Context, q Query) (Result, error) {
 			p.health.recordSuccess("")
 			return Result{}, err
 		}
-		// Unavailable/malformed/auth: keep the direct cover, mark the
-		// result partial, and back off so batch refreshes stop
-		// hammering a dead legacy endpoint.
+		// Unavailable/malformed/auth: keep the direct cover (when the
+		// legacy-HTTP opt-in allows it), mark the result partial, and
+		// back off so batch refreshes stop hammering a dead legacy
+		// endpoint.
 		p.health.recordFailure(KindOf(err).String(), p.clock())
-		partial := Result{ProviderRef: titleID, Artwork: []ArtworkCandidate{direct}}
+		partial := Result{ProviderRef: titleID, Artwork: directArtwork}
 		partial.warn(WarnCatalogFailed)
+		if directBlocked {
+			partial.warn(WarnLegacyHTTPArtworkDisabled)
+		}
 		return partial, nil
 	}
 	p.health.recordSuccess("")
+	if directBlocked {
+		result.warn(WarnLegacyHTTPArtworkDisabled)
+	}
 	// Direct (large) cover first, then catalog assets, deduplicated.
-	merged := []ArtworkCandidate{direct}
-	seen := map[string]bool{direct.Kind + "\x00" + direct.URL: true}
+	merged := append([]ArtworkCandidate{}, directArtwork...)
+	seen := map[string]bool{}
+	if !directBlocked {
+		seen[direct.Kind+"\x00"+direct.URL] = true
+	}
 	for _, cand := range result.Artwork {
 		if seen[cand.Kind+"\x00"+cand.URL] {
 			continue
@@ -744,6 +833,13 @@ func (p *XboxCDN) FetchArtwork(ctx context.Context, c ArtworkCandidate) ([]byte,
 	if assetURL == "" {
 		return nil, providerError(p.Name(), "artwork", KindUntrusted, "artwork host is not an allowlisted Xbox host")
 	}
+	if p.legacyHTTPBlocked(assetURL) {
+		// Explicit, typed refusal before any network contact: the
+		// operator has not opted in to plain-HTTP legacy artwork.
+		return nil, providerError(p.Name(), "artwork", KindDisabled, legacyHTTPArtworkDisabledDetail)
+	}
+	// imageHeaders carries no credentials, and Fetcher strips
+	// Authorization/Cookie on plain HTTP regardless.
 	body, _, err := p.fetcher().Fetch(ctx, assetURL, imageHeaders(), maxImageBytes)
 	if err != nil {
 		return nil, withProvider(err, p.Name(), "artwork")

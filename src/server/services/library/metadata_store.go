@@ -18,6 +18,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/image/webp"
 )
 
 // TitleMetadata is the Phase 5A overlay for one authoritative Title ID.
@@ -238,13 +240,27 @@ type ProviderConfig struct {
 	// Credentials are never sent to those hosts. Stored in app_settings so
 	// no schema change is needed; default off.
 	AllowExternalArtwork bool
+	// AllowLegacyHTTPArtwork is an explicit opt-in (Xbox CDN): artwork may
+	// be fetched over plain HTTP from the exact legacy host
+	// download.xbox.com, which serves no TLS. Catalog/metadata queries
+	// stay on HTTPS and credentials are never sent over HTTP. Stored in
+	// app_settings like AllowExternalArtwork; default off.
+	AllowLegacyHTTPArtwork bool
+}
+
+func (i *Index) providerBoolSetting(ctx context.Context, prefix, name string) bool {
+	var v string
+	err := i.db.QueryRowContext(ctx,
+		"SELECT value FROM app_settings WHERE key=?", prefix+name).Scan(&v)
+	return err == nil && v == "1"
 }
 
 func (i *Index) externalArtworkSetting(ctx context.Context, name string) bool {
-	var v string
-	err := i.db.QueryRowContext(ctx,
-		"SELECT value FROM app_settings WHERE key=?", "provider_external_artwork:"+name).Scan(&v)
-	return err == nil && v == "1"
+	return i.providerBoolSetting(ctx, "provider_external_artwork:", name)
+}
+
+func (i *Index) legacyHTTPArtworkSetting(ctx context.Context, name string) bool {
+	return i.providerBoolSetting(ctx, "provider_legacy_http_artwork:", name)
 }
 
 var providerName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
@@ -269,6 +285,7 @@ func (i *Index) ProviderConfigs(ctx context.Context) ([]ProviderConfig, error) {
 	}
 	for idx := range out {
 		out[idx].AllowExternalArtwork = i.externalArtworkSetting(ctx, out[idx].Name)
+		out[idx].AllowLegacyHTTPArtwork = i.legacyHTTPArtworkSetting(ctx, out[idx].Name)
 	}
 	return out, nil
 }
@@ -283,6 +300,7 @@ func (i *Index) ProviderConfig(ctx context.Context, name string) (ProviderConfig
 	}
 	if err == nil {
 		c.AllowExternalArtwork = i.externalArtworkSetting(ctx, name)
+		c.AllowLegacyHTTPArtwork = i.legacyHTTPArtworkSetting(ctx, name)
 	}
 	return c, err == nil, err
 }
@@ -297,14 +315,24 @@ func (i *Index) SetProviderConfig(ctx context.Context, c ProviderConfig) error {
 		c.Name, c.Enabled, c.BaseURL, c.Username, c.Secret, time.Now().UnixMilli()); err != nil {
 		return err
 	}
-	v := "0"
-	if c.AllowExternalArtwork {
-		v = "1"
+	for _, setting := range []struct {
+		key string
+		on  bool
+	}{
+		{"provider_external_artwork:" + c.Name, c.AllowExternalArtwork},
+		{"provider_legacy_http_artwork:" + c.Name, c.AllowLegacyHTTPArtwork},
+	} {
+		v := "0"
+		if setting.on {
+			v = "1"
+		}
+		if _, err := i.db.ExecContext(ctx, `INSERT INTO app_settings(key,value) VALUES(?,?)
+		 ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			setting.key, v); err != nil {
+			return err
+		}
 	}
-	_, err := i.db.ExecContext(ctx, `INSERT INTO app_settings(key,value) VALUES(?,?)
-	 ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-		"provider_external_artwork:"+c.Name, v)
-	return err
+	return nil
 }
 
 const DefaultArtworkCacheBytes = 512 << 20
@@ -371,28 +399,65 @@ const (
 	maxArtworkPixels = 16 << 20
 )
 
+// hasWebPMagic reports whether data starts with a RIFF/WEBP header. The
+// chunk type (VP8 lossy, VP8L lossless, VP8X extended) is left to the
+// decoder: golang.org/x/image/webp decodes lossy, lossless and
+// alpha-bearing stills, and rejects animated WebP (no top-level VP8/VP8L
+// frame chunk) as an invalid format.
+func hasWebPMagic(data []byte) bool {
+	return len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
+}
+
 // ValidateArtworkImage decodes an untrusted image, rejects anything that is
-// not a bounded JPEG/PNG raster (SVG and other active/executable content
-// included), and re-encodes it so embedded metadata and trailing payloads
-// are stripped before storage.
+// not a bounded JPEG/PNG/WebP raster (SVG and other active/executable
+// content included), and re-encodes it so embedded metadata and trailing
+// payloads are stripped before storage. The cache only ever stores
+// JPEG/PNG: WebP input is re-encoded as JPEG, or as PNG when it carries
+// non-opaque alpha. Dimensions are checked from the header (DecodeConfig)
+// before any full decode, so a small file cannot force an oversized
+// allocation; the same byte/pixel bounds apply to every format.
 func ValidateArtworkImage(data []byte) (encoded []byte, contentType string, width, height int, err error) {
 	if len(data) == 0 || len(data) > maxArtworkBytes {
 		return nil, "", 0, 0, errors.New("library: artwork size out of bounds")
 	}
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || (format != "jpeg" && format != "png") {
-		return nil, "", 0, 0, errors.New("library: artwork must be JPEG or PNG")
+	// Decode WebP through x/image/webp directly rather than relying on
+	// its image.RegisterFormat side effect, so the accepted formats stay
+	// exactly the three handled here.
+	isWebP := hasWebPMagic(data)
+	var cfg image.Config
+	format := ""
+	if isWebP {
+		cfg, err = webp.DecodeConfig(bytes.NewReader(data))
+		format = "webp"
+	} else {
+		cfg, format, err = image.DecodeConfig(bytes.NewReader(data))
+	}
+	if err != nil || (format != "jpeg" && format != "png" && format != "webp") {
+		return nil, "", 0, 0, errors.New("library: artwork must be JPEG, PNG or WebP")
 	}
 	if cfg.Width < 8 || cfg.Height < 8 || cfg.Width > 4096 || cfg.Height > 4096 ||
 		int64(cfg.Width)*int64(cfg.Height) > maxArtworkPixels {
 		return nil, "", 0, 0, errors.New("library: artwork dimensions out of bounds")
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
+	var img image.Image
+	if isWebP {
+		img, err = webp.Decode(bytes.NewReader(data))
+	} else {
+		img, _, err = image.Decode(bytes.NewReader(data))
+	}
+	if err != nil || img.Bounds().Dx() != cfg.Width || img.Bounds().Dy() != cfg.Height {
 		return nil, "", 0, 0, errors.New("library: artwork does not decode")
 	}
+	opaque := true
+	if o, ok := img.(interface{ Opaque() bool }); ok {
+		opaque = o.Opaque()
+	} else if isWebP {
+		// Unknown WebP pixel type: preserve any alpha via PNG rather
+		// than silently flattening it into JPEG.
+		opaque = false
+	}
 	var buf bytes.Buffer
-	if format == "png" {
+	if format == "png" || (isWebP && !opaque) {
 		if err := png.Encode(&buf, img); err != nil {
 			return nil, "", 0, 0, err
 		}
