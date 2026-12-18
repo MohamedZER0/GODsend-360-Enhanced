@@ -192,6 +192,12 @@ form .check {
 .brand svg {
   color: var(--accent);
 }
+.brand small {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
 .brand svg {
   width: 33px;
 }
@@ -230,6 +236,7 @@ nav a,
 nav a {
   margin-bottom: 2px;
   min-height: 40px;
+  min-width: 0;
 }
 nav a:hover,
 .profile a:hover,

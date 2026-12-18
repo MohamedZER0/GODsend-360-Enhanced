@@ -1,0 +1,60 @@
+# GODsend 360 Enhanced - TrueNAS SCALE Custom App example (generic).
+# Replace every /example path and the origin with your own values in a
+# private copy. Pin the image by digest for production, or use the
+# latest tag if you prefer automatic container updates.
+services:
+  godsend-360-enhanced:
+    image: ghcr.io/mohamedzer0/godsend-360-enhanced:v1.0.0
+    # image: ghcr.io/mohamedzer0/godsend-360-enhanced@sha256:REPLACE_WITH_VERIFIED_DIGEST
+    # image: ghcr.io/mohamedzer0/godsend-360-enhanced:latest
+    platform: linux/amd64
+    user: "568:568"
+    command: ["-origin", "https://catalog.example.test:8443", "-cert", "/tls/tls.crt", "-key", "/tls/tls.key"]
+    environment:
+      NAS_ORIGIN: "https://catalog.example.test:8443"
+      NAS_CA: /tls/ca.crt
+      TZ: UTC
+    ports:
+      - "127.0.0.1:8443:8080"
+    volumes:
+      - type: bind
+        source: /example/library
+        target: /library
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /example/state
+        target: /data
+        bind: {create_host_path: false}
+      - type: bind
+        source: /example/downloads
+        target: /downloads
+        bind: {create_host_path: false}
+      - type: bind
+        source: /example/workspace
+        target: /workspace
+        bind: {create_host_path: false}
+      - type: bind
+        source: /example/output
+        target: /output
+        bind: {create_host_path: false}
+      - type: bind
+        source: /example/certificates
+        target: /tls
+        read_only: true
+        bind: {create_host_path: false}
+    tmpfs:
+      - /temp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cpus: 2
+    mem_limit: 1g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,10 +1,98 @@
-# GODsend 360
+# GODsend 360 Enhanced
 
-**[TrueNAS deployment](docs/nas/deployment.md)** · [Registry and scanning](docs/nas/registry.md) · [Read-only Xbox inventory and previews](docs/nas/xbox.md)
+A self-hosted Xbox 360 library manager for TrueNAS and Docker, with
+GOD/ISO/XEX conversion, artwork, multidisc grouping, Title Update
+management and persistent background jobs.
 
-**[NAS browser, setup and API](docs/nas/README.md)** · Separate Linux application with local administrator authentication and read-only library management.
+GODsend 360 Enhanced is a fork of
+[ghostyshell/GODSend-360](https://github.com/ghostyshell/GODSend-360).
+It adds a standalone NAS application (the subject of this README's
+first half) alongside the original desktop application (documented
+further down). The fork is not endorsed by the upstream project.
+Upstream copyright and MIT license notices are preserved.
 
-**Enhanced NAS development** · [Architecture and roadmap](DEVELOPMENT.md) · [Offline library scanner](docs/features.md#offline-library-scanner). The CLI supports an [optional persistent SQLite catalog](DEVELOPMENT.md#persistent-offline-catalog). The existing Docker image still runs the legacy backend.
+## Enhanced NAS application (v1.0.0)
+
+The NAS application is a single-administrator Linux service with an
+embedded web interface. It inventories an Xbox 360 collection from a
+read-only library mount and never writes to the library or installs
+anything on a console.
+
+Features:
+
+- Read-only scanning and SQLite catalog of GOD, ISO, XEX, XBLA, DLC,
+  Title Update and avatar content, with logical multidisc grouping
+  and edition handling.
+- Artwork and metadata from opt-in providers (XboxUnity, RomM, and a
+  legacy Xbox CDN mode), with a persistent batch retrieval job.
+- Title Update Manager: compatibility judged per Media ID and base
+  version (compatible, incompatible or unknown), bulk download plans,
+  staged downloads only. Nothing is installed or activated.
+- Conversion Workshop: native GOD, ISO, XISO and extracted-XEX
+  conversion routes, chained conversions from previous outputs,
+  atomic publication, shared-pool space accounting, and an optional
+  Compressatorium provider for ISO to XISO and ISO to ZAR.
+- Original ISO import and authorized-source acquisition with a
+  separate operator allowlist. Reconstructed ISOs are always labelled
+  reconstructed, never original or Redump verified.
+- Unified Jobs page covering scans, artwork, Title Updates,
+  conversions, downloads and verification, with restart recovery.
+- Hardened container: non-root, read-only root filesystem, dropped
+  capabilities, no Docker socket, no privileged mode.
+
+### Quick start
+
+Images are published to GHCR:
+
+- `ghcr.io/mohamedzer0/godsend-360-enhanced:v1.0.0` (stable)
+- `ghcr.io/mohamedzer0/godsend-360-enhanced:latest` (same digest as
+  the current stable release)
+- `ghcr.io/mohamedzer0/godsend-360-enhanced:sha-<commit>` (immutable)
+
+Pinning by digest is recommended for production. See
+[TrueNAS deployment](docs/nas/deployment.md) for the full guide,
+[compose.nas.yml](compose.nas.yml) for Docker Compose,
+[compose.truenas.yml](compose.truenas.yml) for a TrueNAS Custom App,
+and [.env.example](.env.example) for configuration. Required mounts:
+`/library` (read-only), `/data`, `/downloads`, `/workspace`,
+`/output`, `/tls` (read-only).
+
+Documentation:
+
+- [NAS guide and API](docs/nas/README.md)
+- [Deployment, backup, rollback and upgrade](docs/nas/deployment.md)
+- [Conversion Workshop and Compressatorium](docs/nas/conversion-workshop.md)
+- [Title Update Manager](docs/nas/title-updates.md)
+- [Artwork and metadata providers](docs/nas/providers.md)
+- [Configuration reference](docs/nas/configuration.md)
+- [Troubleshooting and FAQ](docs/nas/troubleshooting.md)
+- [Security policy](SECURITY.md)
+- [Release notes for v1.0.0](docs/nas/release-1.0.0.md)
+
+### Enhanced NAS vs original GODsend 360
+
+| | Enhanced NAS | Original desktop |
+|---|---|---|
+| Runs on | TrueNAS / Docker (Linux amd64) | Windows, macOS, Linux desktop |
+| Library access | Read-only inventory | Transfer folder, FTP to console |
+| Console writes | None | Installs and transfers via FTP/Aurora |
+| Conversion | GOD/ISO/XISO/XEX/ZAR workshop | ISO to GOD pipeline |
+| Title Updates | Check, stage, verify (no install) | Discover and install |
+| Artwork | XboxUnity, RomM, legacy CDN | Multiple cover sources |
+| Jobs | Persistent unified job manager | Desktop queue |
+
+Supported platform for the NAS image is linux/amd64 (TrueNAS SCALE
+and Docker). The Go code also builds for linux/arm64, but no arm64
+image is published for v1.0.0.
+
+Known limitations are documented in
+[release notes](docs/nas/release-1.0.0.md) and the
+[troubleshooting guide](docs/nas/troubleshooting.md). Optional
+network providers and download automation are disabled by default
+for new installations.
+
+---
+
 
 [![Discord](https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/d3sFnrgpJn)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/ghosty99)

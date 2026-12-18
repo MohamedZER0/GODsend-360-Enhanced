@@ -12,6 +12,8 @@ Read [DEVELOPMENT.md](DEVELOPMENT.md) for milestones and security boundaries. Cu
 - Future management operations require authentication, server-side path checks, dry runs and explicit confirmation before console writes. Fail closed on destination conflicts and incompatible updates. Never overwrite automatically or activate updates automatically.
 - Preserve upstream MIT attribution and review third-party licenses before importing code. Follow the legacy release instructions below only for explicitly authorized releases.
 
+- Enhanced NAS v1.0.0 stable release process (explicitly authorized by the fork owner): publish only from main through the NAS image workflow approval gate, with `v1.0.0`, `latest` and immutable `sha-<commit>` tags at one verified digest, plus a GitHub release. This supersedes the legacy desktop no-tags/no-releases rule below for the NAS application only; the legacy desktop release process is unchanged. Never publish on pushes or pull requests.
+
 ## Project overview
 
 GODsend-360 is a local-network game management system for Xbox 360 consoles running the Aurora dashboard. It has three main components:

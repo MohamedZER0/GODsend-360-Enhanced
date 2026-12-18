@@ -20,7 +20,7 @@ import (
 	"godsend/services/library"
 )
 
-const Version = "0.7.0"
+const Version = "1.0.0"
 
 type event struct {
 	At     time.Time `json:"at"`
@@ -132,6 +132,7 @@ func NewWithOptions(idx *library.Index, auth *Auth, origin string, assets fs.FS,
 	registerBatch(mux, idx, batch)
 	registerTitleUpdates(mux, idx, tu)
 	registerConversion(mux, idx, conversion)
+	registerUnifiedJobs(mux, idx, j, batch, tu, conversion)
 	if opts.Console != nil {
 		opts.Console.register(mux, idx, j)
 	}
@@ -250,6 +251,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			default:
 				if strings.HasPrefix(p, "/api/v1/scans/") && strings.HasSuffix(p, "/cancel") {
 					action = "Cancel scan"
+				}
+				if strings.HasPrefix(p, "/api/v1/jobs/") {
+					// Fixed names only: type/id stay out of the log.
+					switch {
+					case strings.HasSuffix(p, "/pause"):
+						action = "Pause job"
+					case strings.HasSuffix(p, "/resume"):
+						action = "Resume job"
+					case strings.HasSuffix(p, "/cancel"):
+						action = "Cancel job"
+					case strings.HasSuffix(p, "/retry-failed"):
+						action = "Retry failed job items"
+					}
 				}
 			}
 			s.record(action, rec.status)

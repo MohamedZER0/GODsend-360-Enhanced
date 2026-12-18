@@ -252,9 +252,31 @@ const fmtEta = (seconds?: number) => {
   return Math.floor(minutes / 60) + 'h ' + (minutes % 60) + 'm'
 }
 
+const compatibilityHelp: Record<string, string> = {
+  compatible:
+    'Compatible: this update matches a base package edition (Title ID, Media ID and version) in your library.',
+  incompatible:
+    'Incompatible: this update is for a different edition or Media ID than the base packages in your library, so it cannot be downloaded for them.',
+  unknown:
+    'Unknown compatibility: the available metadata does not prove this update matches your edition. It needs an explicit override before downloading.',
+}
 export function CompatibilityBadge({ value }: { value: string }) {
   const v = (value || 'unknown').toLowerCase()
-  return <span className={'tu-badge tu-' + v}>{v.charAt(0).toUpperCase() + v.slice(1)}</span>
+  return (
+    <span className={'tu-badge tu-' + v} title={compatibilityHelp[v] || compatibilityHelp.unknown}>
+      {v.charAt(0).toUpperCase() + v.slice(1)}
+    </span>
+  )
+}
+export function CompatibilityLegend() {
+  return (
+    <p className="tu-meta">
+      Compatibility compares each update with the base editions in your library: <b>Compatible</b>{' '}
+      matches your Title ID, Media ID and version; <b>Incompatible</b> is for a different edition
+      and cannot be downloaded for your packages; <b>Unknown</b> cannot be proven either way from
+      the available metadata and needs an explicit override before downloading.
+    </p>
+  )
 }
 
 function Disclaimer() {
@@ -1431,6 +1453,7 @@ export function TitleUpdatesPage() {
         downloads on this server. This tool never installs or activates a title update on a
         console.
       </p>
+      <CompatibilityLegend />
       {summaryError ? (
         <div className="notice" role="alert">
           Title update summary is unavailable on this server yet.

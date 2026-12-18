@@ -183,6 +183,22 @@ var migrations = []string{
  CREATE INDEX conversion_job_items_status ON conversion_job_items(job_id,status,id);
  CREATE TABLE conversion_outputs(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,format TEXT NOT NULL,route TEXT NOT NULL DEFAULT '',title_id TEXT NOT NULL DEFAULT '',media_id TEXT NOT NULL DEFAULT '',disc INTEGER NOT NULL DEFAULT 0,discs INTEGER NOT NULL DEFAULT 0,size INTEGER NOT NULL DEFAULT 0,sha256 TEXT NOT NULL DEFAULT '',source_package_id INTEGER NOT NULL DEFAULT 0,source_name TEXT NOT NULL DEFAULT '',verified INTEGER NOT NULL DEFAULT 0,created_ms INTEGER NOT NULL);
  CREATE INDEX conversion_outputs_title ON conversion_outputs(title_id,created_ms);`,
+	// Schema 8 (v1.0.0): conversion stages/provider/output-sourced
+	// items, richer output provenance/state, and original-ISO
+	// candidates discovered from the separate ISO archive allowlist.
+	// Append-only ALTERs preserve all schema-7 data and settings.
+	`ALTER TABLE conversion_job_items ADD COLUMN stage TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversion_job_items ADD COLUMN source_output_id INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE conversion_job_items ADD COLUMN provider TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversion_outputs ADD COLUMN game_name TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversion_outputs ADD COLUMN edition TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversion_outputs ADD COLUMN region TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversion_outputs ADD COLUMN parent_output_id INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE conversion_outputs ADD COLUMN source_format TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversion_outputs ADD COLUMN state TEXT NOT NULL DEFAULT 'present';
+ ALTER TABLE conversion_outputs ADD COLUMN verified_ms INTEGER NOT NULL DEFAULT 0;
+ CREATE TABLE iso_candidates(id INTEGER PRIMARY KEY,title_id TEXT NOT NULL DEFAULT '',media_id TEXT NOT NULL DEFAULT '',edition TEXT NOT NULL DEFAULT '',region TEXT NOT NULL DEFAULT '',disc INTEGER NOT NULL DEFAULT 0,discs INTEGER NOT NULL DEFAULT 0,provider TEXT NOT NULL,provider_ref TEXT NOT NULL,name TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,sha256 TEXT NOT NULL DEFAULT '',trusted_hash INTEGER NOT NULL DEFAULT 0,match_status TEXT NOT NULL DEFAULT 'unmatched',discovered_ms INTEGER NOT NULL DEFAULT 0,UNIQUE(provider,provider_ref));
+ CREATE INDEX iso_candidates_title ON iso_candidates(title_id,media_id);`,
 }
 
 func (x *Index) migrate() error {

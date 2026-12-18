@@ -54,6 +54,15 @@ type ConversionEngineOptions struct {
 	DeviceID func(dir string) (string, bool)
 	// PollInterval is the Compressatorium status poll cadence.
 	PollInterval time.Duration
+	// ISOArchiveResolve builds the original-ISO archive client from
+	// persisted settings (separate allowlist). Nil disables downloads.
+	ISOArchiveResolve func(ctx context.Context) (ISOArchiveClient, error)
+}
+
+// SetISOArchiveResolver wires the ISO archive client after
+// construction (the NAS layer builds it from persisted settings).
+func (e *ConversionEngine) SetISOArchiveResolver(resolve func(ctx context.Context) (ISOArchiveClient, error)) {
+	e.opts.ISOArchiveResolve = resolve
 }
 
 const conversionSpaceMargin = 64 << 20
@@ -171,7 +180,7 @@ func conversionPeak(route ConversionRoute, estimated, sourceSize int64) (workspa
 	switch route {
 	case RouteXEXToGOD:
 		workspace = 2 * estimated
-	case RouteISOToZAR:
+	case RouteISOToZAR, RouteISOToXISO:
 		workspace = sourceSize + estimated
 	}
 	return workspace, output
@@ -381,6 +390,12 @@ func (e *ConversionEngine) probeItem(ctx context.Context, item Item) (Conversion
 // persists the job and launches it. A plan conflict rejects the job:
 // existing outputs are never overwritten.
 func (e *ConversionEngine) Start(ctx context.Context, packageIDs []int64, route ConversionRoute, verify bool) (ConversionJob, error) {
+	return e.StartWithOptions(ctx, ConversionPlanRequest{PackageIDs: packageIDs, Route: route}, verify)
+}
+
+// StartWithOptions is Start with output sources and provider choice.
+func (e *ConversionEngine) StartWithOptions(ctx context.Context, req ConversionPlanRequest, verify bool) (ConversionJob, error) {
+	route := req.Route
 	// Recover orphaned publish staging before planning, but never
 	// while a job is publishing.
 	e.mu.Lock()
@@ -389,13 +404,13 @@ func (e *ConversionEngine) Start(ctx context.Context, packageIDs []int64, route 
 	if idle {
 		e.removeStalePublish()
 	}
-	plan, err := e.Plan(ctx, packageIDs, route)
+	plan, err := e.PlanWithOptions(ctx, req)
 	if err != nil {
 		return ConversionJob{}, err
 	}
 	for _, item := range plan.Items {
 		if item.Conflict != "" {
-			if strings.HasPrefix(item.Conflict, "route ") {
+			if strings.HasPrefix(item.Conflict, "route ") || strings.HasPrefix(item.Conflict, "source output") {
 				return ConversionJob{}, ErrConversionInvalid
 			}
 			return ConversionJob{}, ErrConversionOutputConflict
@@ -405,7 +420,7 @@ func (e *ConversionEngine) Start(ctx context.Context, packageIDs []int64, route 
 	if err != nil {
 		return ConversionJob{}, err
 	}
-	if err := e.validateRunnable(ctx, route, settings); err != nil {
+	if err := e.validateRunnable(ctx, route, plan.Provider, settings); err != nil {
 		return ConversionJob{}, err
 	}
 	// Space: output must hold every result (they accumulate);
@@ -431,7 +446,20 @@ func (e *ConversionEngine) Start(ctx context.Context, packageIDs []int64, route 
 		edition, kind string
 	}
 	provenanceByPackage := map[int64]provenance{}
+	provenanceByOutput := map[int64]provenance{}
 	for _, item := range plan.Items {
+		if item.OutputID > 0 {
+			output, err := e.outputByID(ctx, item.OutputID)
+			if err != nil {
+				return ConversionJob{}, err
+			}
+			edition := output.Edition
+			if edition == "" {
+				edition = output.Region
+			}
+			provenanceByOutput[item.OutputID] = provenance{edition, outputSourceKind(output.Format)}
+			continue
+		}
 		catalog, _, err := e.idx.BrowsePackage(ctx, item.PackageID)
 		if err != nil {
 			return ConversionJob{}, err
@@ -456,10 +484,17 @@ func (e *ConversionEngine) Start(ctx context.Context, packageIDs []int64, route 
 	}
 	for _, item := range plan.Items {
 		prov := provenanceByPackage[item.PackageID]
+		if item.OutputID > 0 {
+			prov = provenanceByOutput[item.OutputID]
+		}
+		name := item.GameName
+		if name == "" {
+			name = item.Name
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO conversion_job_items
-		 (job_id,package_id,route,name,title_id,media_id,disc,discs,edition,source_name,source_kind,bytes_total,updated_ms)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			jobID, item.PackageID, string(route), item.Name, item.TitleID, item.MediaID,
+		 (job_id,package_id,source_output_id,provider,stage,route,name,title_id,media_id,disc,discs,edition,source_name,source_kind,bytes_total,updated_ms)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			jobID, item.PackageID, item.OutputID, plan.Provider, "preparing", string(route), name, item.TitleID, item.MediaID,
 			item.Disc, item.Discs, prov.edition, item.Name, prov.kind,
 			item.EstimatedBytes, now); err != nil {
 			return ConversionJob{}, err
@@ -480,16 +515,35 @@ func (e *ConversionEngine) Start(ctx context.Context, packageIDs []int64, route 
 }
 
 // validateRunnable checks storage and provider prerequisites.
-func (e *ConversionEngine) validateRunnable(ctx context.Context, route ConversionRoute, settings ConversionSettings) error {
+func (e *ConversionEngine) validateRunnable(ctx context.Context, route ConversionRoute, provider string, settings ConversionSettings) error {
 	if ok, _, _ := e.dirStatus(e.opts.WorkspaceDir); !ok {
 		return ErrConversionWorkspaceUnavailable
 	}
 	if ok, _, _ := e.dirStatus(e.opts.OutputDir); !ok {
 		return ErrConversionOutputUnavailable
 	}
-	if route == RouteISOToZAR {
-		if !settings.Compressatorium.Enabled ||
-			!slices.Contains(settings.Capabilities, "iso-to-zar") {
+	if string(route) == "iso-download" {
+		if !settings.ISOArchiveEnabled || len(settings.ISOArchiveItems) == 0 {
+			return ErrConversionRouteUnavailable
+		}
+		if e.opts.ISOArchiveResolve == nil {
+			return ErrConversionRouteUnavailable
+		}
+		client, err := e.opts.ISOArchiveResolve(ctx)
+		if err != nil || client == nil {
+			return ErrConversionRouteUnavailable
+		}
+		return nil
+	}
+	if provider == "" {
+		provider, _ = normalizeProvider(route, "")
+	}
+	if provider == "compressatorium" {
+		info, ok := convRouteInfo(route)
+		if !ok {
+			return ErrConversionInvalidRoute
+		}
+		if available, _, _ := routeAvailableNow(info, settings, provider); !available {
 			return ErrConversionRouteUnavailable
 		}
 		if e.resolve == nil {
@@ -601,7 +655,7 @@ func (e *ConversionEngine) Resume(ctx context.Context, id int64) (ConversionJob,
 	if err != nil {
 		return ConversionJob{}, err
 	}
-	if err := e.validateRunnable(ctx, ConversionRoute(job.Route), settings); err != nil {
+	if err := e.validateRunnable(ctx, ConversionRoute(job.Route), e.jobProvider(ctx, id), settings); err != nil {
 		return ConversionJob{}, err
 	}
 	if err := e.transition(ctx, id, "running", "paused", "interrupted"); err != nil {
@@ -646,7 +700,7 @@ func (e *ConversionEngine) RetryFailed(ctx context.Context, id int64) (Conversio
 	if err != nil {
 		return ConversionJob{}, err
 	}
-	if err := e.validateRunnable(ctx, ConversionRoute(job.Route), settings); err != nil {
+	if err := e.validateRunnable(ctx, ConversionRoute(job.Route), e.jobProvider(ctx, id), settings); err != nil {
 		return ConversionJob{}, err
 	}
 	tx, err := e.idx.db.BeginTx(ctx, nil)
@@ -655,7 +709,7 @@ func (e *ConversionEngine) RetryFailed(ctx context.Context, id int64) (Conversio
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `UPDATE conversion_job_items
-	 SET status='pending',bytes_done=0,speed_bps=0,error_kind='',error_message='',output_name='',output_size=0,output_format='',sha256='',updated_ms=?
+	 SET status='pending',stage='preparing',bytes_done=0,speed_bps=0,error_kind='',error_message='',output_name='',output_size=0,output_format='',sha256='',updated_ms=?
 	 WHERE job_id=? AND status='failed'`, tuNowMS(), id); err != nil {
 		return ConversionJob{}, err
 	}
@@ -760,22 +814,39 @@ func (e *ConversionEngine) run(ctx context.Context, job ConversionJob, done chan
 	}
 }
 
+// jobProvider returns the provider recorded on a job's items.
+func (e *ConversionEngine) jobProvider(ctx context.Context, jobID int64) string {
+	var provider string
+	_ = e.idx.db.QueryRowContext(ctx,
+		"SELECT provider FROM conversion_job_items WHERE job_id=? AND provider<>'' ORDER BY id LIMIT 1",
+		jobID).Scan(&provider)
+	return provider
+}
+
+// setStage persists an item's stage.
+func (e *ConversionEngine) setStage(itemID int64, stage string) {
+	_, _ = e.idx.db.ExecContext(context.Background(),
+		"UPDATE conversion_job_items SET stage=?,updated_ms=? WHERE id=? AND status='running'",
+		stage, tuNowMS(), itemID)
+}
+
 func (e *ConversionEngine) claim(ctx context.Context, jobID int64) (ConversionJobItem, bool, error) {
 	var item ConversionJobItem
 	item.JobID = jobID
 	err := e.idx.db.QueryRowContext(ctx, `UPDATE conversion_job_items
-	 SET status='running',attempts=attempts+1,bytes_done=0,speed_bps=0,output_name='',output_size=0,output_format='',sha256='',updated_ms=?
+	 SET status='running',stage='preparing',attempts=attempts+1,bytes_done=0,speed_bps=0,output_name='',output_size=0,output_format='',sha256='',updated_ms=?
 	 WHERE id=(SELECT id FROM conversion_job_items
 	  WHERE job_id=? AND status='pending' ORDER BY id LIMIT 1)
-	 RETURNING id,package_id,route,name,title_id,media_id,disc,discs,edition,source_name,source_kind,bytes_total,attempts`,
+	 RETURNING id,package_id,source_output_id,provider,route,name,title_id,media_id,disc,discs,edition,source_name,source_kind,bytes_total,attempts,notes`,
 		tuNowMS(), jobID).
-		Scan(&item.ID, &item.PackageID, &item.Route, &item.Name, &item.TitleID, &item.MediaID,
+		Scan(&item.ID, &item.PackageID, &item.SourceOutputID, &item.Provider, &item.Route, &item.Name, &item.TitleID, &item.MediaID,
 			&item.Disc, &item.Discs, &item.Edition, &item.SourceName, &item.SourceKind,
-			&item.BytesTotal, &item.Attempts)
+			&item.BytesTotal, &item.Attempts, &item.Notes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return item, false, nil
 	}
 	item.Status = "running"
+	item.Stage = "preparing"
 	return item, err == nil, err
 }
 
@@ -791,7 +862,7 @@ func (e *ConversionEngine) abortedItem(job ConversionJob, item ConversionJobItem
 		itemStatus = "skipped"
 	}
 	_, _ = e.idx.db.ExecContext(ctx,
-		"UPDATE conversion_job_items SET status=?,bytes_done=0,speed_bps=0,updated_ms=? WHERE id=?",
+		"UPDATE conversion_job_items SET status=?,stage='preparing',bytes_done=0,speed_bps=0,updated_ms=? WHERE id=?",
 		itemStatus, tuNowMS(), item.ID)
 }
 
@@ -830,25 +901,59 @@ func (p *progressReporter) report(done, total int64) {
 		}
 	}
 	p.last, p.lastAt = now, done
+	if total > 0 && done > total*95/100 {
+		done = total * 95 / 100
+	}
 	_, _ = p.engine.idx.db.ExecContext(context.Background(),
 		"UPDATE conversion_job_items SET bytes_done=?,bytes_total=?,speed_bps=?,updated_ms=? WHERE id=? AND status='running'",
 		done, total, p.speed, tuNowMS(), p.itemID)
 }
 
 // processItem converts one claimed item and moves the result into the
-// output area, recording the inventory entry.
+// output area, recording the inventory entry. Stages are persisted:
+// preparing -> validating -> converting -> verifying -> publishing ->
+// completed.
 func (e *ConversionEngine) processItem(ctx context.Context, job ConversionJob, item ConversionJobItem, settings ConversionSettings) {
-	route := ConversionRoute(item.Route)
-	catalog, missing, err := e.idx.BrowsePackage(ctx, item.PackageID)
-	if err != nil || missing {
-		if ctx.Err() != nil {
-			e.abortedItem(job, item)
-			return
-		}
-		e.failItem(item, "source_unavailable")
+	if job.Kind == "iso-download" || item.Route == "iso-download" {
+		e.processISODownloadItem(ctx, job, item, settings)
 		return
 	}
-	workspacePeak, outputPeak := conversionPeak(route, item.BytesTotal, catalog.Size)
+	route := ConversionRoute(item.Route)
+	provider := item.Provider
+	if provider == "" {
+		provider, _ = normalizeProvider(route, "")
+	}
+	e.setStage(item.ID, "preparing")
+	var catalog Item
+	var parentOutput *ConversionOutput
+	var sourceSize int64
+	if item.SourceOutputID > 0 {
+		output, err := e.outputByID(ctx, item.SourceOutputID)
+		if err != nil || output.State != "present" {
+			if ctx.Err() != nil {
+				e.abortedItem(job, item)
+				return
+			}
+			e.failItem(item, "source_unavailable")
+			return
+		}
+		parentOutput = &output
+		sourceSize = output.Size
+	} else {
+		var missing bool
+		var err error
+		catalog, missing, err = e.idx.BrowsePackage(ctx, item.PackageID)
+		if err != nil || missing {
+			if ctx.Err() != nil {
+				e.abortedItem(job, item)
+				return
+			}
+			e.failItem(item, "source_unavailable")
+			return
+		}
+		sourceSize = catalog.Size
+	}
+	workspacePeak, outputPeak := conversionPeak(route, item.BytesTotal, sourceSize)
 	if err := e.checkConversionSpace(workspacePeak, outputPeak); err != nil {
 		e.failItem(item, spaceErrorKind(err, "workspace_unavailable"))
 		return
@@ -860,7 +965,6 @@ func (e *ConversionEngine) processItem(ctx context.Context, job ConversionJob, i
 		return
 	}
 	defer os.RemoveAll(workRoot)
-	// A previous attempt may have left partial output; start clean.
 	if entries, err := os.ReadDir(workRoot); err == nil {
 		for _, entry := range entries {
 			_ = os.RemoveAll(filepath.Join(workRoot, entry.Name()))
@@ -868,15 +972,56 @@ func (e *ConversionEngine) processItem(ctx context.Context, job ConversionJob, i
 	}
 
 	reporter := &progressReporter{engine: e, itemID: item.ID}
+	e.setStage(item.ID, "validating")
 	var result ConversionResult
-	if route == RouteISOToZAR {
-		result, err = e.convertViaCompressatorium(ctx, job, item, catalog, workRoot, settings, reporter.report)
+	if provider == "compressatorium" {
+		var source externalSource
+		if parentOutput != nil {
+			_, probe, err := e.outputConversionSource(ctx, *parentOutput)
+			if err != nil {
+				e.failItem(item, conversionErrorKind(err))
+				return
+			}
+			abs, _ := e.outputAbs(parentOutput.Name)
+			source = externalSource{probe: probe, stage: func(ctx context.Context, dest string, progress func(done, total int64)) error {
+				_, _, err := copyFileExclusive(ctx, abs, dest, parentOutput.Size)
+				if progress != nil && parentOutput.Size > 0 {
+					progress(parentOutput.Size/2, parentOutput.Size)
+				}
+				return err
+			}}
+		} else {
+			probe, err := e.probeItem(ctx, catalog)
+			if err != nil {
+				e.failItem(item, conversionErrorKind(err))
+				return
+			}
+			source = externalSource{probe: probe, stage: func(ctx context.Context, dest string, progress func(done, total int64)) error {
+				return e.stageSourceISO(ctx, catalog, dest, progress)
+			}}
+		}
+		e.setStage(item.ID, "converting")
+		result, err = e.convertViaCompressatorium(ctx, job, item, route, source, workRoot, settings, reporter.report)
 	} else {
 		var src ConversionSource
 		var cleanup func()
-		src, cleanup, err = e.conversionSource(ctx, catalog)
+		if parentOutput != nil {
+			src, _, err = e.outputConversionSource(ctx, *parentOutput)
+			cleanup = func() {}
+		} else {
+			src, cleanup, err = e.conversionSource(ctx, catalog)
+			if err == nil {
+				// Validate the intermediate/source identity first.
+				if _, probeErr := ProbeConversionSource(src); probeErr != nil {
+					err = probeErr
+				}
+			}
+		}
 		if err == nil {
+			e.setStage(item.ID, "converting")
 			result, err = Convert(ctx, src, route, workRoot, reporter.report)
+		}
+		if cleanup != nil {
 			cleanup()
 		}
 	}
@@ -892,9 +1037,20 @@ func (e *ConversionEngine) processItem(ctx context.Context, job ConversionJob, i
 		e.abortedItem(job, item)
 		return
 	}
-	// Optional extra verification of the workspace output before it is
-	// published (the core already verifies structurally; this re-checks
-	// identity against the result).
+	// Human-readable naming: rename the top-level workspace result
+	// before publish (GOD layout is never renamed). Collision with
+	// an existing output fails closed at publish/plan time.
+	if settings.HumanReadableNames && result.Format != FormatGOD {
+		desired := outputNameFor(settings, route, item.Name, result.TitleID, result.MediaID, result.Disc, result.Discs)
+		top := strings.Split(result.OutputPath, "/")[0]
+		if desired != "" && desired != top && !strings.Contains(desired, "/") {
+			if err := os.Rename(filepath.Join(workRoot, top), filepath.Join(workRoot, desired)); err == nil {
+				result.OutputPath = desired
+				result.Paths = []string{desired}
+			}
+		}
+	}
+	e.setStage(item.ID, "verifying")
 	verified := false
 	if job.Verify || settings.AutoVerify {
 		if result.Format != FormatZAR {
@@ -905,14 +1061,9 @@ func (e *ConversionEngine) processItem(ctx context.Context, job ConversionJob, i
 				return
 			}
 		}
-		// ZAR has no structural verifier; hashing alone does not
-		// count as verified.
 		verified = result.Format != FormatZAR
 	}
-	// Record the publish intent before anything appears in the
-	// output area, so a crash between the atomic rename and the
-	// inventory insert can be reconciled honestly at startup
-	// instead of leaving a complete output nobody recorded.
+	e.setStage(item.ID, "publishing")
 	intentName := publishIntentName(result)
 	_, _ = e.idx.db.ExecContext(context.Background(), `UPDATE conversion_job_items
 	 SET title_id=?,media_id=?,disc=?,discs=?,output_name=?,output_size=?,
@@ -921,8 +1072,6 @@ func (e *ConversionEngine) processItem(ctx context.Context, job ConversionJob, i
 		result.SizeBytes, string(result.Format), result.SHA256, tuNowMS(), item.ID)
 	outputName, err := e.publishOutput(workRoot, result)
 	if err != nil {
-		// Publication did not complete; the intent must not later be
-		// mistaken for a published output.
 		_, _ = e.idx.db.ExecContext(context.Background(), `UPDATE conversion_job_items
 		 SET output_name='',output_size=0,output_format='',sha256='',updated_ms=? WHERE id=?`,
 			tuNowMS(), item.ID)
@@ -933,23 +1082,43 @@ func (e *ConversionEngine) processItem(ctx context.Context, job ConversionJob, i
 		e.failItem(item, conversionErrorKind(err))
 		return
 	}
+	gameName := e.gameNameFor(ctx, result.TitleID, item.Name)
+	edition, region, srcFormat := item.Edition, e.regionFor(ctx, result.TitleID, item.SourceName), ""
+	var parentID int64
+	if parentOutput != nil {
+		parentID = parentOutput.ID
+		srcFormat = parentOutput.Format
+		if parentOutput.Edition != "" {
+			edition = parentOutput.Edition
+		}
+		if parentOutput.Region != "" {
+			region = parentOutput.Region
+		}
+		if parentOutput.GameName != "" {
+			gameName = parentOutput.GameName
+		}
+	} else if catalog.Kind != "" {
+		srcFormat = sourceFormat(catalog.Kind)
+	}
 	output, err := e.recordOutput(ctx, ConversionOutput{
 		Name: outputName, Format: string(result.Format), Route: string(route),
 		TitleID: result.TitleID, MediaID: result.MediaID,
 		Disc: result.Disc, Discs: result.Discs, Size: result.SizeBytes,
 		SHA256: result.SHA256, SourcePackageID: item.PackageID,
 		SourceName: item.SourceName, Verified: verified,
+		GameName: gameName, Edition: edition, Region: region,
+		ParentOutputID: parentID, SourceFormat: srcFormat,
 	})
 	if err != nil {
-		// The file is published; inventory failure is reported on the
-		// item rather than deleting a good output.
 		e.failItem(item, string(ConvErrIO))
 		return
 	}
 	_ = output
-	notes := sanitizeConversionText(strings.Join(result.Notes, " "), 512)
+	history := e.routeHistory(ctx, parentID, string(route))
+	notes := sanitizeConversionText(strings.Join(result.Notes, " ")+
+		fmt.Sprintf(" Provider: %s. Route history: %s.", provider, history), 512)
 	_, _ = e.idx.db.ExecContext(context.Background(), `UPDATE conversion_job_items
-	 SET status='completed',title_id=?,media_id=?,disc=?,discs=?,bytes_done=bytes_total,
+	 SET status='completed',stage='completed',title_id=?,media_id=?,disc=?,discs=?,bytes_done=bytes_total,
 	 speed_bps=0,output_name=?,output_size=?,output_format=?,sha256=?,error_kind='',
 	 error_message='',notes=?,updated_ms=? WHERE id=?`,
 		result.TitleID, result.MediaID, result.Disc, result.Discs, outputName,
@@ -971,7 +1140,7 @@ func conversionErrorKind(err error) string {
 		return string(ce.Kind)
 	}
 	var be *BatchError
-	if errors.As(err, &be) && strings.HasPrefix(be.Kind, "compressatorium_") {
+	if errors.As(err, &be) && be.Kind != "" {
 		return be.Kind
 	}
 	switch {
@@ -1300,7 +1469,7 @@ func (e *ConversionEngine) removeStalePublish() {
 // removeStalePublish, so existence here means the commit rename
 // landed.
 func (e *ConversionEngine) reconcilePublished(ctx context.Context) {
-	rows, err := e.idx.db.QueryContext(ctx, `SELECT i.id,i.job_id,i.package_id,i.route,
+	rows, err := e.idx.db.QueryContext(ctx, `SELECT i.id,i.job_id,i.package_id,i.source_output_id,i.route,
 	 i.name,i.title_id,i.media_id,i.disc,i.discs,i.source_name,i.output_name,
 	 i.output_size,i.output_format,i.sha256,j.verify
 	 FROM conversion_job_items i JOIN conversion_jobs j ON j.id=i.job_id
@@ -1309,19 +1478,19 @@ func (e *ConversionEngine) reconcilePublished(ctx context.Context) {
 		return
 	}
 	type intent struct {
-		itemID, jobID, packageID int64
-		route, name, titleID     string
-		mediaID, sourceName      string
-		disc, discs              int
-		outputName, outputFormat string
-		outputSize               int64
-		sha256                   string
-		verify                   bool
+		itemID, jobID, packageID, sourceOutputID int64
+		route, name, titleID                     string
+		mediaID, sourceName                      string
+		disc, discs                              int
+		outputName, outputFormat                 string
+		outputSize                               int64
+		sha256                                   string
+		verify                                   bool
 	}
 	var intents []intent
 	for rows.Next() {
 		var in intent
-		if err := rows.Scan(&in.itemID, &in.jobID, &in.packageID, &in.route, &in.name,
+		if err := rows.Scan(&in.itemID, &in.jobID, &in.packageID, &in.sourceOutputID, &in.route, &in.name,
 			&in.titleID, &in.mediaID, &in.disc, &in.discs, &in.sourceName,
 			&in.outputName, &in.outputSize, &in.outputFormat, &in.sha256, &in.verify); err == nil {
 			intents = append(intents, in)
@@ -1357,10 +1526,11 @@ func (e *ConversionEngine) reconcilePublished(ctx context.Context) {
 				Discs: in.discs, Size: in.outputSize, SHA256: in.sha256,
 				SourcePackageID: in.packageID, SourceName: in.sourceName,
 				Verified: in.verify && in.outputFormat != string(FormatZAR),
+				GameName: in.name, ParentOutputID: in.sourceOutputID,
 			})
 		}
 		_, _ = e.idx.db.ExecContext(ctx, `UPDATE conversion_job_items
-		 SET status='completed',bytes_done=bytes_total,speed_bps=0,error_kind='',
+		 SET status='completed',stage='completed',bytes_done=bytes_total,speed_bps=0,error_kind='',
 		 error_message='',updated_ms=? WHERE id=?`, tuNowMS(), in.itemID)
 	}
 }
@@ -1601,6 +1771,8 @@ func (e *ConversionEngine) Import(ctx context.Context, name string) (ConversionO
 		Route: "import", TitleID: probe.TitleID, MediaID: probe.MediaID,
 		Disc: probe.Disc, Discs: probe.Discs, Size: size, SHA256: sha,
 		SourceName: name, Verified: true,
+		GameName: e.gameNameFor(ctx, probe.TitleID, name),
+		Region:   e.regionFor(ctx, probe.TitleID, name),
 	})
 }
 

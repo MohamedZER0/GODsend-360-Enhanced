@@ -9,6 +9,40 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-18
+
+First stable release of the GODsend 360 Enhanced NAS application.
+The legacy desktop application keeps its separate 2.x version line.
+
+### Added
+
+- Unified Jobs page covering scans, artwork and metadata, Title
+  Update checks and downloads, conversions, original ISO downloads
+  and verification, with a global active-jobs indicator.
+- Conversion outputs and imported ISOs as sources for chained
+  conversions, searchable output inventory, re-verification, safe
+  removal of generated outputs, and missing or modified detection.
+- Compressatorium capability discovery with reasons, provider
+  selection, ISO to XISO and ISO to ZAR through the external
+  provider when genuinely supported (ZAR requires Compressatorium
+  4.6.0 or newer).
+- Original ISO acquisition from explicitly authorized sources with
+  a separate Internet Archive operator allowlist, download preview
+  and confirmation, and persistent downloads.
+- Fork-specific documentation, TrueNAS Custom App YAML, example
+  environment, configuration reference, provider and Title Update
+  guides, troubleshooting, and a security policy.
+
+### Changed
+
+- Database schema 8. Upgrading from v0.7.0 keeps the same six
+  mounts and preserves settings, artwork and job history; back up
+  the closed `/data` directory first. Rollback requires restoring
+  that backup with the previous image digest.
+- Conversion progress now reports meaningful stages instead of
+  sitting at 100% during verification and publication.
+
+
 ### Fixed
 
 - Phase 5C conversion publication hardening (pre-merge review): outputs are staged and fsynced on the destination filesystem and renamed into place without replacement, so an interrupted multi-file publish cannot leave a partial directory looking complete and name collisions fail closed instead of merging or suffixing; orphaned staging and GOD `.data` roll back at startup, and publish intents recorded before the rename reconcile the inventory after a crash. Free-space prechecks now detect workspace/output sharing one storage pool and account for workspace, intermediates, staging copies and accumulated outputs together.

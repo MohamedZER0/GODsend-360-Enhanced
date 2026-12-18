@@ -572,7 +572,7 @@ func TestMigrationV4ToV5(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate a Phase 5A (schema v4) catalog.
-	if _, err := idx.db.Exec(`DROP TABLE conversion_job_items; DROP TABLE conversion_jobs; DROP TABLE conversion_outputs; DROP TABLE title_update_job_items; DROP TABLE title_update_jobs; DROP TABLE title_updates; DROP TABLE title_update_checks; DROP TABLE metadata_job_items; DROP TABLE metadata_jobs;
+	if _, err := idx.db.Exec(`DROP TABLE iso_candidates; DROP TABLE conversion_job_items; DROP TABLE conversion_jobs; DROP TABLE conversion_outputs; DROP TABLE title_update_job_items; DROP TABLE title_update_jobs; DROP TABLE title_updates; DROP TABLE title_update_checks; DROP TABLE metadata_job_items; DROP TABLE metadata_jobs;
 	 PRAGMA user_version=4`); err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +580,7 @@ func TestMigrationV4ToV5(t *testing.T) {
 	idx = openFixture(t, data, root)
 	defer idx.Close()
 	var version int
-	if err := idx.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 7 {
+	if err := idx.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 8 {
 		t.Fatalf("version = %d %v", version, err)
 	}
 	cfg, ok, err := idx.ProviderConfig(t.Context(), "romm")
