@@ -127,6 +127,36 @@ func TestManagementBoundary(t *testing.T) {
 	}
 	func() {
 		defer start(true)()
+		t.Run("dashboard navigation", func(t *testing.T) {
+			for _, tc := range []struct {
+				method, path, mode, dest, user, origin string
+				want                                   int
+			}{
+				{"GET", "/", "navigate", "document", "?1", "", 200},
+				{"GET", "/", "navigate", "document", "", "", 403},
+				{"GET", "/", "navigate", "iframe", "?1", "", 403},
+				{"GET", "/", "cors", "empty", "?1", "", 403},
+				{"GET", "/", "navigate", "document", "?1", "https://other.test", 403},
+				{"GET", "/api/v1/library", "navigate", "document", "?1", "", 403},
+				{"POST", "/api/v1/scans", "navigate", "document", "?1", testNASOrigin, 403},
+				{"POST", "/", "navigate", "document", "?1", testNASOrigin, 403},
+			} {
+				w := b.request(tc.method, tc.path, "", func(r *http.Request) {
+					r.Header.Set("Sec-Fetch-Site", "cross-site")
+					r.Header.Set("Sec-Fetch-Mode", tc.mode)
+					r.Header.Set("Sec-Fetch-Dest", tc.dest)
+					if tc.user != "" {
+						r.Header.Set("Sec-Fetch-User", tc.user)
+					}
+					if tc.origin != "" {
+						r.Header.Set("Origin", tc.origin)
+					}
+				})
+				if w.Code != tc.want || (tc.want == 200 && w.Body.String() != "synthetic shell") {
+					t.Errorf("navigation %+v: got %d %q", tc, w.Code, w.Body.String())
+				}
+			}
+		})
 		for _, p := range []string{"/healthz", "/readyz"} {
 			w := b.get(p, 200)
 			if w.Body.Len() > 128 || strings.Contains(w.Body.String(), "operator") {

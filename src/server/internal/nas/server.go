@@ -20,7 +20,7 @@ import (
 	"godsend/services/library"
 )
 
-const Version = "1.0.0"
+const Version = "1.0.1"
 
 type event struct {
 	At     time.Time `json:"at"`
@@ -212,7 +212,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	origin := r.Header.Values("Origin")
-	if len(origin) > 1 || len(origin) == 1 && origin[0] != s.origin || r.Method == "POST" && len(origin) != 1 || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+	// A click from a dashboard on another scheme is cross-site. Only allow
+	// user-activated top-level navigation to the public static shell.
+	shellNavigation := r.Method == http.MethodGet && r.URL.Path == "/" &&
+		r.URL.RawPath == "" && len(origin) == 0 &&
+		r.Header.Get("Sec-Fetch-Mode") == "navigate" &&
+		r.Header.Get("Sec-Fetch-Dest") == "document" &&
+		r.Header.Get("Sec-Fetch-User") == "?1"
+	if len(origin) > 1 || len(origin) == 1 && origin[0] != s.origin || r.Method == "POST" && len(origin) != 1 ||
+		(r.Header.Get("Sec-Fetch-Site") == "cross-site" && !shellNavigation) {
 		fail(w, 403, "invalid_origin")
 		return
 	}
