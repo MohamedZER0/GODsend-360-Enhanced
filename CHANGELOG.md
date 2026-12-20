@@ -9,6 +9,18 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-20
+
+### Fixed
+
+- User-initiated top-level navigation to the GODsend homepage from an
+  external dashboard (for example a homepage app on another scheme)
+  is no longer rejected as cross-site. The exception applies only to
+  a user-activated GET navigation for the public static shell at `/`
+  with no Origin header; API routes, POST requests, iframe and fetch
+  requests, and all authentication and origin protections are
+  unchanged.
+
 ## [1.0.0] - 2026-12-18
 
 First stable release of the GODsend 360 Enhanced NAS application.
